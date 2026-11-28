@@ -1,7 +1,5 @@
-## hy2tui v0.2.2 — Discord: голос и стримы
+## hy2tui v0.2.3 — Discord voice
 
-- **Звонки больше не рвутся из-за самого hy2tui.** Сторож «мёртвой связи» раньше мог перезапустить туннель под нагрузкой (во время стрима пинг растёт). Теперь он срабатывает, только когда трафик совсем не идёт.
-- **QUIC-туннель настроен под длинные потоки:** окна 16/32 МБ (стрим не упирается в окно), keepalive каждые 5 с (NAT провайдера не забывает UDP-сессию), idle-timeout 30 с.
-- **Проверка качества голоса** в окне здоровья (`L`): 40 STUN-пингов через туннель → потери %, задержка и джиттер. Запускается сама после подключения, `v` — повторить.
-  - потери < 3 % и джиттер < 30 мс — звонки нормальные;
-  - больше — провайдер режет UDP: задайте bandwidth (Brutal) в профиле и включите port hopping на сервере (порт-диапазон в ссылке, напр. `:20000-50000`).
+- **Discord no longer leaks out of the tunnel through shared IPs.** Cloudflare puts thousands of sites on one IP. When a `.ru` site from notToVPN shared an IP with `discord.com` / `gateway.discord.gg`, that IP was routed directly → the ISP blocked it → Discord's gateway dropped and voice reconnected over and over, while video streams kept playing. Now the addresses of call services (Discord, Telegram, WhatsApp, Zoom…) always stay in the tunnel, and the QUIC→TCP switch never touches them.
+- **New "Discord route" check** in the health window (`L`, `v` to repeat): shows whether every Discord address goes through the tunnel and how fast the gateway answers.
+- Includes 0.2.2: the watchdog no longer restarts a busy tunnel, bigger QUIC windows, keepalive 5 s, voice quality test (loss / jitter).

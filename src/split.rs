@@ -79,12 +79,26 @@ impl Bypass {
         self.patterns.read().unwrap().iter().any(|p| n == *p || (n.len() > p.len() && n.ends_with(p.as_str()) && n.as_bytes()[n.len() - p.len() - 1] == b'.'))
     }
 
+    /// A voice service now uses these IPs: back into the tunnel.
+    pub fn protect(&self, ips: &[IpAddr]) {
+        let mut set = self.added.lock().unwrap();
+        for a in ips {
+            if set.remove(a) {
+                let (fam, cidr) = match a {
+                    IpAddr::V4(v) => ("-4", format!("{v}/32")),
+                    IpAddr::V6(v) => ("-6", format!("{v}/128")),
+                };
+                ip(&[fam, "rule", "del", "to", &cidr, "lookup", "main", "pref", PREF]);
+            }
+        }
+    }
+
     /// Route these IPs outside the tunnel. Returns the newly added ones.
     pub fn add_ips(&self, ips: &[IpAddr]) -> Vec<IpAddr> {
         let mut out = vec![];
         let mut set = self.added.lock().unwrap();
         for a in ips {
-            if a.is_loopback() || a.is_unspecified() || !set.insert(*a) {
+            if a.is_loopback() || a.is_unspecified() || crate::net::is_protected(a) || !set.insert(*a) {
                 continue;
             }
             let (fam, cidr) = match a {
@@ -160,5 +174,15 @@ mod tests {
         assert!(rules.contains("8765:") && rules.contains("203.0.113.99"));
         drop(b); // Drop removes them
         assert!(!show().contains("203.0.113.99"));
+    }
+
+    /// A .ru site sharing an IP with Discord must not pull Discord out.
+    #[test]
+    fn voice_ips_never_go_direct() {
+        let b = Bypass::new(&["ru".into()], &["192.0.2.53".into()]);
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+        crate::net::protect(&[ip]);
+        assert!(b.add_ips(&[ip]).is_empty());
+        std::mem::forget(b);
     }
 }

@@ -245,6 +245,65 @@ pub fn is_realtime(name: &str) -> bool {
     REALTIME.iter().any(|d| n == *d || n.ends_with(&format!(".{d}")))
 }
 
+/// Does Discord go through the tunnel? Resolves its main names (through
+/// our DNS) and asks the kernel which interface each address leaves by,
+/// then opens a TCP connection to the gateway. Ok(summary) / Err(problem).
+pub fn discord_check(tun: &str) -> Result<String, String> {
+    use std::net::ToSocketAddrs;
+    let mut bad = vec![];
+    for n in ["gateway.discord.gg", "discord.com", "cdn.discordapp.com", "media.discordapp.net"] {
+        let Ok(addrs) = (n, 443).to_socket_addrs() else {
+            bad.push(format!("{n}: no DNS answer"));
+            continue;
+        };
+        for a in addrs.filter(|a| a.is_ipv4()).take(2) {
+            let out = std::process::Command::new("ip").args(["route", "get", &a.ip().to_string()]).output();
+            let txt = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            if !txt.is_empty() && !txt.contains(&format!("dev {tun}")) {
+                bad.push(format!("{n} ({}) bypasses the tunnel", a.ip()));
+            }
+        }
+    }
+    if !bad.is_empty() {
+        return Err(bad.join("; "));
+    }
+    let t = std::time::Instant::now();
+    let a = ("gateway.discord.gg", 443).to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())).ok_or("gateway.discord.gg: no address")?;
+    std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(6)).map_err(|e| format!("gateway.discord.gg: {e}"))?;
+    Ok(format!("all through the tunnel · gateway {} ms", t.elapsed().as_millis()))
+}
+
+/// Addresses that a call/voice service (Discord, Telegram…) resolved to.
+/// Cloudflare and others share one IP between thousands of sites: a .ru
+/// site on the same IP must not pull Discord out of the tunnel (direct
+/// route → blocked by the ISP → voice reconnects forever), and a web site
+/// on the same IP must not switch Discord's UDP 443 off.
+static PROTECTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<std::net::IpAddr>>> = std::sync::LazyLock::new(Default::default);
+
+pub fn is_protected(ip: &std::net::IpAddr) -> bool {
+    PROTECTED.lock().unwrap().contains(ip)
+}
+
+/// Remember a voice service's addresses; undo any QUIC rule on them.
+pub fn protect(ips: &[std::net::IpAddr]) {
+    let new: Vec<_> = {
+        let mut p = PROTECTED.lock().unwrap();
+        ips.iter().filter(|ip| !ip.is_unspecified() && p.insert(**ip)).copied().collect()
+    };
+    if new.is_empty() {
+        return;
+    }
+    let mut g = QUIC.lock().unwrap();
+    if let Some(set) = g.as_mut() {
+        for ip in new {
+            if set.remove(&ip) {
+                let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
+                ipt(tool, &["-w", "-D", QCHAIN, "-d", &ip.to_string(), "-j", "REJECT"]);
+            }
+        }
+    }
+}
+
 /// A web site's addresses: its HTTP/3 goes over TCP from now on.
 pub fn quic_deny(ips: &[std::net::IpAddr]) {
     let mut g = QUIC.lock().unwrap();
@@ -257,7 +316,7 @@ pub fn quic_deny(ips: &[std::net::IpAddr]) {
         set.clear();
     }
     for ip in ips {
-        if !ip.is_unspecified() && set.insert(*ip) {
+        if !ip.is_unspecified() && !is_protected(ip) && set.insert(*ip) {
             let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
             ipt(tool, &["-w", "-A", QCHAIN, "-d", &ip.to_string(), "-j", "REJECT"]);
         }

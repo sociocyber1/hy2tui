@@ -619,7 +619,26 @@ pub fn nx_reply(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, _tcp: bool, no_aaaa: bool, no_https: bool) -> (Option<Vec<u8>>, bool) {
+fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, tcp: bool, no_aaaa: bool, no_https: bool) -> (Option<Vec<u8>>, bool) {
+    let (ans, direct) = resolve_inner(q, ups, bypass, tcp, no_aaaa, no_https);
+    if !direct {
+        if let (Some(a), Some((name, _))) = (&ans, parse_query(q)) {
+            if crate::net::is_realtime(&name) {
+                if let Some((_, ips, _)) = parse_answer(a) {
+                    if !ips.is_empty() {
+                        crate::net::protect(&ips);
+                        if let Some(b) = bypass {
+                            b.protect(&ips);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (ans, direct)
+}
+
+fn resolve_inner(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, _tcp: bool, no_aaaa: bool, no_https: bool) -> (Option<Vec<u8>>, bool) {
     if q.len() > 12 {
         if let Some((name, t)) = parse_query(q) {
             if no_aaaa && t == "AAAA" {

@@ -1122,7 +1122,7 @@ fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
 }
 
 fn draw_health(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 96, 20);
+    let r = centered(f.area(), 100, 21);
     f.render_widget(Clear, r);
     let s = &app.store.settings;
     let sess = app.session.as_ref();
@@ -1148,6 +1148,11 @@ fn draw_health(f: &mut Frame, app: &App) {
         Some((true, false)) => check(Some(false), "UDP (calls, Discord, games)", "server passes only DNS — fix on the server".into()),
         Some((false, false)) => check(Some(false), "UDP (calls, Discord, games)", "blocked by the server — enable UDP there".into()),
         None => check(None, "UDP (calls, Discord, games)", if s.tun { "checking…".into() } else { "TUN mode only".into() }),
+    });
+    l.push(match &app.discord {
+        Some(Ok(m)) => check(Some(true), "Discord route", m.clone()),
+        Some(Err(e)) => check(Some(false), "Discord route", e.clone()),
+        None => check(None, "Discord route", "[v] test".into()),
     });
     l.push(match (app.voice_testing, app.voice) {
         (true, _) => check(None, "voice quality", "testing… (2 s)".into()),
