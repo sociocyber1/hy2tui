@@ -47,6 +47,12 @@ pub enum Popup {
     Input { kind: InputKind, title: String, hint: String, buf: String },
     Confirm { text: String, idx: usize },
     Help,
+    /// health check: is everything protected?
+    Health,
+    /// traffic per day
+    Usage,
+    /// speed test (running or result)
+    Speed,
 }
 
 pub struct Session {
@@ -65,6 +71,8 @@ pub struct Session {
     pub mixed: Option<crate::mixed::MixedProxy>,
     pub bypass: Option<Arc<crate::split::Bypass>>,
     pub sysctl_restore: Vec<(String, String)>,
+    /// UDP 443 (QUIC) rejected on the TUN while connected
+    pub quic_blocked: Option<String>,
 }
 
 impl Drop for Session {
@@ -80,6 +88,9 @@ impl Drop for Session {
         }
         self.dns_server.take();
         net::restore_sysctl(&self.sysctl_restore);
+        if let Some(t) = self.quic_blocked.take() {
+            net::quic_block(&t, false);
+        }
         let _ = std::fs::remove_file(&self.cfg_path);
     }
 }
@@ -117,7 +128,7 @@ pub struct Stats {
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>) }
 
 pub struct App {
     pub paths: Paths,
@@ -158,6 +169,18 @@ pub struct App {
     auto_repaired: bool,
     /// watchdog: when the last automatic repair ran, and how many in a row
     last_repair: Option<Instant>,
+    /// speed test: running?, last result (Mbit/s)
+    pub speed_running: bool,
+    pub speed: Option<Result<f64, String>>,
+    /// traffic per day (kept on disk) and the counters already counted
+    pub usage: crate::extras::Usage,
+    usage_mark: (u64, u64),
+    usage_saved: Instant,
+    /// key API request running; when the last one started
+    key_busy: bool,
+    last_key: Option<Instant>,
+    /// exit-IP lookup failed at: retry later, not in a loop
+    ip_failed: Option<Instant>,
     repairs: u32,
     /// physical default route ("wlan0 via 192.168.1.1"), to notice Wi-Fi changes
     net_sig: Option<String>,
@@ -196,7 +219,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, speed_running: false, speed: None, usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -279,12 +302,30 @@ impl App {
                 Err(e) => return self.toast(format!("{e:#}"), true),
             }
         }
+        // notToVPN: listed sites go straight out — in TUN (via our DNS) and
+        // in the browser proxy; their DNS is the router's (Wi-Fi / modem)
+        let direct_dns: Vec<String> = if s.direct_dns_wifi {
+            let w = net::system_dns();
+            if w.is_empty() { s.direct_dns.clone() } else { w }
+        } else {
+            s.direct_dns.clone()
+        };
+        let mut bypass: Option<Arc<crate::split::Bypass>> = None;
+        if s.not_to_vpn {
+            if s.tun && !s.override_dns {
+                pre_log.push("notToVPN in TUN mode needs \"override_dns = true\" (it works through hy2tui's DNS)".into());
+            } else {
+                let b = Arc::new(crate::split::Bypass::new(&s.not_to_vpn_domains, &direct_dns));
+                pre_log.push(format!("notToVPN: {} go direct (DNS {})", b.patterns().join(", "), direct_dns.join(", ")));
+                bypass = Some(b);
+            }
+        }
         // mixed SOCKS5+HTTP port for browsers
         let mut mixed = None;
         let mut proxy_ports = None;
         if want_proxy {
             let (sp, hp) = (crate::mixed::free_port(), crate::mixed::free_port());
-            match crate::mixed::MixedProxy::start(s.proxy.trim(), sp, hp) {
+            match crate::mixed::MixedProxy::start(s.proxy.trim(), sp, hp, bypass.clone()) {
                 Ok(m) => {
                     mixed = Some(m);
                     proxy_ports = Some((sp, hp));
@@ -343,21 +384,9 @@ impl App {
         };
 
         let mut dns_server = None;
-        let mut bypass = None;
-        if s.not_to_vpn {
-            if !s.tun {
-                self.log(Level::Warn, "notToVPN works in TUN mode only (proxy users choose per app)");
-            } else if !s.override_dns {
-                self.log(Level::Warn, "notToVPN needs \"override_dns = true\" (it works through hy2tui's DNS)");
-            } else {
-                let b = Arc::new(crate::split::Bypass::new(&s.not_to_vpn_domains, &s.direct_dns));
-                self.log(Level::Info, format!("notToVPN: {} go direct (DNS {})", b.patterns().join(", "), s.direct_dns.join(", ")));
-                bypass = Some(b);
-            }
-        }
         let dns = if s.tun && s.override_dns {
             // our forwarder logs every query and maps IPs → domains
-            let servers = match DnsServer::start(&s.dns, self.dns_tx.clone(), bypass.clone(), s.ipv6 == "on") {
+            let servers = match DnsServer::start(&s.dns, self.dns_tx.clone(), bypass.clone().filter(|_| s.tun), s.ipv6 == "on", s.block_quic) {
                 Ok(srv) => {
                     dns_server = Some(srv);
                     vec![crate::dns::LISTEN_IP.to_string()]
@@ -386,6 +415,7 @@ impl App {
             profile, uri, server_ips, cfg_path, child: Some(child),
             started: Instant::now(), connected_at: None, restarts: 0, reconnects: 0,
             next_restart: None, dns, dns_server, mixed, bypass, sysctl_restore,
+            quic_blocked: (s.tun && s.block_quic && net::quic_block(&s.tun_name, true)).then(|| s.tun_name.clone()),
         });
         self.status = Status::Connecting;
         self.screen = Screen::Dashboard;
@@ -421,11 +451,152 @@ impl App {
 
     pub fn disconnect(&mut self) {
         self.retry_connect = None;
+        self.count_usage(true);
         if self.session.take().is_some() {
             self.log(Level::Info, "disconnected; DNS and routes restored");
             self.toast("Disconnected", false);
         }
         self.status = Status::Disconnected;
+    }
+
+    // ------------------------------------------------------------ extras
+
+    /// Add new traffic to today's total (saved every minute and on disconnect).
+    fn count_usage(&mut self, save: bool) {
+        let (d, u) = (self.stats.down_total, self.stats.up_total);
+        if d < self.usage_mark.0 || u < self.usage_mark.1 {
+            self.usage_mark = (0, 0); // counters restarted (new session)
+        }
+        let (dd, du) = (d - self.usage_mark.0, u - self.usage_mark.1);
+        if dd + du > 0 {
+            self.usage.add(dd, du);
+            self.usage_mark = (d, u);
+        }
+        if save || self.usage_saved.elapsed() > Duration::from_secs(60) {
+            self.usage_saved = Instant::now();
+            self.usage.save();
+            self.paths.give_back(&self.paths.data_dir.join("usage.tsv"));
+        }
+    }
+
+    /// [s]: how fast is the VPN right now?
+    pub fn start_speed_test(&mut self) {
+        self.popup = Popup::Speed;
+        if self.speed_running {
+            return;
+        }
+        if self.status != Status::Connected {
+            self.speed = Some(Err("connect first".into()));
+            return;
+        }
+        self.speed_running = true;
+        self.speed = None;
+        let via = if self.store.settings.tun { None } else { self.session.as_ref().and_then(|s| s.mixed.as_ref()).map(|m| m.listen) };
+        let tx = self.probe_tx.clone();
+        std::thread::spawn(move || { let _ = tx.send(Probe::Speed(crate::extras::speed_test(via))); });
+    }
+
+    /// [b] on Connections/DNS: the site in the top row goes direct (notToVPN).
+    fn bypass_top(&mut self) {
+        let name = match self.tab {
+            Tab::Dns => self.dns_log.iter().rev().skip(self.dns_scroll).map(|e| e.name.clone()).next(),
+            _ => self
+                .traffic
+                .conns
+                .iter()
+                .rev()
+                .filter(|c| !self.only_open || c.is_open())
+                .skip(self.conn_scroll)
+                .find_map(|c| c.domain.clone()),
+        };
+        let Some(name) = name else { return self.toast("No site in the top row — scroll to the site you want", true) };
+        // "www.ozon.ru" → "ozon.ru": the whole site, not just one host
+        let labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
+        let site = if labels.len() > 2 { labels[labels.len() - 2..].join(".") } else { labels.join(".") };
+        let st = &mut self.store.settings;
+        if !st.not_to_vpn_domains.iter().any(|d| d == &site) {
+            st.not_to_vpn_domains.push(site.clone());
+        }
+        st.not_to_vpn = true;
+        self.save();
+        let live = self.session.as_ref().and_then(|s| s.bypass.as_ref()).map(|b| b.add_pattern(&site)).is_some();
+        self.toast(
+            if live { format!("{site} now goes direct (notToVPN)") } else { format!("{site} added to notToVPN — reconnect to apply") },
+            false,
+        );
+    }
+
+    // ------------------------------------------------------------ key API
+
+    /// Ask the SocioCyberneering API for this computer's key (fresh = new
+    /// password/port). Runs in the background; the tunnel is down meanwhile.
+    pub fn request_key(&mut self, fresh: bool, connect_after: bool) {
+        if self.key_busy {
+            return;
+        }
+        let st = &self.store.settings;
+        if st.user_id.is_empty() {
+            self.store.settings.user_id = crate::store::new_uuid();
+            self.save();
+        }
+        let st = &self.store.settings;
+        let (base, key, id) = (st.api_url.clone(), st.api_key.clone(), st.user_id.clone());
+        self.key_busy = true;
+        self.last_key = Some(Instant::now());
+        self.log(Level::Info, if fresh { "asking the server for a fresh key…" } else { "getting this computer's key from the server…" });
+        let tx = self.probe_tx.clone();
+        std::thread::spawn(move || {
+            let r = if fresh {
+                crate::api::recreate(&base, &key, &id).or_else(|_| crate::api::create(&base, &key, &id))
+            } else {
+                crate::api::obtain(&base, &key, &id)
+            };
+            let _ = tx.send(Probe::Key(r.map(|k| k.url).map_err(|e| format!("{e:#}")), connect_after));
+        });
+    }
+
+    /// [R]: get a fresh key now and connect with it.
+    fn renew_key(&mut self) {
+        if self.key_busy {
+            return self.toast("Already asking the server for a key…", false);
+        }
+        self.disconnect();
+        self.status = Status::Connecting;
+        self.screen = Screen::Dashboard;
+        self.request_key(true, true);
+        self.toast("Re-creating your key…", false);
+    }
+
+    fn on_api_key(&mut self, r: Result<String, String>, connect_after: bool) {
+        self.key_busy = false;
+        match r {
+            Ok(url) => {
+                let idx = self.store.set_managed(&url);
+                self.store.last_used = Some(idx);
+                self.save();
+                let port = crate::uri::Hy2Uri::parse(&url).map(|u| u.ports.clone()).unwrap_or_default();
+                self.log(Level::Info, format!("new key received (port {port})"));
+                if self.store.settings.notify {
+                    net::notify("hy2tui", "A fresh VPN key was received — connecting");
+                }
+                self.toast("Fresh key received", false);
+                if connect_after && self.session.is_none() {
+                    self.sel = idx;
+                    self.connect(idx);
+                }
+            }
+            Err(e) => {
+                self.log(Level::Warn, format!("key API: {e}"));
+                self.toast("Could not get a key from the server — will retry", true);
+                // try again a bit later (the network may be coming up)
+                if connect_after {
+                    if let Some(i) = self.store.managed() {
+                        self.retry_connect = Some((i, Instant::now() + Duration::from_secs(20)));
+                        self.store.last_used = Some(i);
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------ watchdog
@@ -470,6 +641,18 @@ impl App {
             return;
         }
         let Some(sess) = &self.session else { return };
+        // our own key (from the SocioCyberneering API) that doesn't connect
+        // within 10 s: the server was rebuilt or the key changed — get a fresh one
+        let managed = self.store.last_used.and_then(|i| self.store.profiles.get(i)).is_some_and(|p| p.managed);
+        if managed && self.store.settings.auto_key && !self.key_busy && self.net_sig.is_some()
+            && sess.connected_at.is_none() && sess.started.elapsed() > Duration::from_secs(10)
+            && self.last_key.is_none_or(|t| t.elapsed() > Duration::from_secs(60))
+        {
+            self.log(Level::Warn, "the key did not connect within 10 s — asking the server for a fresh one");
+            self.disconnect();
+            self.request_key(true, true);
+            return;
+        }
         // a successful hour resets the back-off
         if self.status == Status::Connected && self.last_repair.is_some_and(|t| t.elapsed() > Duration::from_secs(120)) {
             self.repairs = 0;
@@ -513,6 +696,9 @@ impl App {
                         sess.connected_at = Some(Instant::now());
                     }
                     sess.reconnects = l.count.unwrap_or(1).saturating_sub(1);
+                    if sess.reconnects == 0 && self.store.settings.notify && self.status != Status::Connected {
+                        net::notify("hy2tui — protected", &format!("Connected to {}", sess.profile.name));
+                    }
                     sess.restarts = 0;
                 }
                 self.status = Status::Connected;
@@ -575,6 +761,11 @@ impl App {
                     self.probing_ip = false;
                     if v.is_some() {
                         self.stats.public_ip = v;
+                        self.ip_failed = None;
+                    } else {
+                        // ip-api once per connection; on failure a few retries, spaced out
+                        self.last_ip = None;
+                        self.ip_failed = Some(Instant::now());
                     }
                 }
                 Probe::Apps(m) => {
@@ -584,6 +775,14 @@ impl App {
                 Probe::DnsTimes(v) => {
                     self.dns_probing = false;
                     self.dns_times.extend(v);
+                }
+                Probe::Key(r, ca) => self.on_api_key(r, ca),
+                Probe::Speed(r) => {
+                    self.speed_running = false;
+                    if let Ok(m) = &r {
+                        self.log(Level::Info, format!("speed test: {m:.1} Mbit/s"));
+                    }
+                    self.speed = Some(r);
                 }
                 Probe::DnsBench(v) => {
                     self.dns_benching = false;
@@ -614,6 +813,7 @@ impl App {
         self.supervise();
 
         if self.last_sample.elapsed() >= SAMPLE_EVERY {
+            self.count_usage(false);
             self.last_sample = Instant::now();
             self.sample();
         }
@@ -792,7 +992,7 @@ impl App {
             let tx = self.probe_tx.clone();
             std::thread::spawn(move || { let _ = tx.send(Probe::Latency(net::latency_ms(via))); });
         }
-        if connected && !self.probing_ip && self.last_ip.is_none_or(|t| t.elapsed() >= Duration::from_secs(120)) {
+        if connected && !self.probing_ip && self.last_ip.is_none() && self.ip_failed.is_none_or(|t| t.elapsed() >= Duration::from_secs(45)) {
             self.probing_ip = true;
             self.last_ip = Some(now);
             let tx = self.probe_tx.clone();
@@ -819,7 +1019,13 @@ impl App {
         }
         // popups first
         match std::mem::replace(&mut self.popup, Popup::None) {
-            Popup::Help => return,
+            Popup::Help | Popup::Health | Popup::Usage => return,
+            Popup::Speed => {
+                if k.code == KeyCode::Char('s') {
+                    self.start_speed_test(); // again
+                }
+                return;
+            }
             Popup::Dns { sel, adding, reset_armed } => {
                 self.key_dns(k, sel, adding, reset_armed);
                 return;
@@ -884,6 +1090,9 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.sel = n.saturating_sub(1),
             KeyCode::Enter | KeyCode::Char('c') => if n > 0 { self.connect(self.sel) },
             KeyCode::Char('x') => self.disconnect(),
+            KeyCode::Char('R') => self.renew_key(),
+            KeyCode::Char('L') => self.popup = Popup::Health,
+            KeyCode::Char('u') => self.popup = Popup::Usage,
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
             KeyCode::Char('v') | KeyCode::Char('p') => match net::read_clipboard() {
                 Some(t) => self.add_text(&t),
@@ -972,6 +1181,11 @@ impl App {
         let scroll = |v: &mut usize, d: i64, max: usize| *v = (*v as i64 + d).clamp(0, max as i64) as usize;
         match k.code {
             KeyCode::Char('x') | KeyCode::Char('d') => self.disconnect(),
+            KeyCode::Char('R') => self.renew_key(),
+            KeyCode::Char('s') => self.start_speed_test(),
+            KeyCode::Char('L') => self.popup = Popup::Health,
+            KeyCode::Char('u') => self.popup = Popup::Usage,
+            KeyCode::Char('b') if matches!(self.tab, Tab::Connections | Tab::Dns) => self.bypass_top(),
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
             KeyCode::Char('r') => if let Some(i) = self.store.last_used { self.connect(i) },
             KeyCode::Char('i') => self.last_ip = None,
@@ -1213,6 +1427,7 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
     }
 
     let mut app = App::new(paths, store, core_path);
+    app.usage = crate::extras::Usage::load(app.paths.data_dir.join("usage.tsv"));
     // start from a clean network: leftovers of crashes or of a closed CyberVPN
     if crate::store::is_root() {
         let tun = app.store.settings.tun_name.clone();
@@ -1223,7 +1438,15 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
     if app.core_path.is_none() {
         app.toast("Hysteria core not found — quit and run: hy2tui install-core", true);
     }
-    if app.store.profiles.is_empty() {
+    if app.store.settings.user_id.is_empty() {
+        app.store.settings.user_id = crate::store::new_uuid(); // made once, kept forever
+        app.save();
+    }
+    // first run: this computer's own key from the SocioCyberneering server
+    let want_connect = autoconnect.is_some() || app.store.profiles.is_empty();
+    if app.store.settings.auto_key && app.store.managed().is_none() {
+        app.request_key(false, want_connect);
+    } else if app.store.profiles.is_empty() {
         app.toast("No profiles yet: copy a hy2:// link and press [v]", false);
     }
 
@@ -1234,7 +1457,7 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
         prev_hook(info);
     }));
 
-    if let Some(i) = autoconnect {
+    if let Some(i) = autoconnect.filter(|_| !app.key_busy) {
         if i < app.store.profiles.len() {
             app.sel = i;
             app.connect(i);

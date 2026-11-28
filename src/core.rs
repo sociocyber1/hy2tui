@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn config_shape() {
         let u = Hy2Uri::parse("hy2://pw@vpn.example.com:45765?obfs=salamander&obfs-password=ob&sni=vpn.example.com#t").unwrap();
-        let p = Profile { name: "t".into(), uri: String::new(), up_mbps: Some(50), down_mbps: Some(200) };
+        let p = Profile { name: "t".into(), uri: String::new(), up_mbps: Some(50), down_mbps: Some(200), ..Default::default() };
         let ips: Vec<IpAddr> = vec!["203.0.113.7".parse().unwrap()];
         let c = build_config(&p, &u, &Settings::default(), &ips, Some((31001, 31002)));
         assert_eq!(c["socks5"]["listen"], "127.0.0.1:31001");

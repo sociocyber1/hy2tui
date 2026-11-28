@@ -525,11 +525,27 @@ fn report(tx: &Sender<DnsEvent>, q: &[u8], ans: Option<&[u8]>, t0: Instant, tcp:
 
 /// Resolve through the tunnel, or directly for notToVPN names (and route
 /// the answer's IPs outside the tunnel before the app sees them).
-fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, _tcp: bool, no_aaaa: bool) -> (Option<Vec<u8>>, bool) {
-    if no_aaaa && q.len() > 12 {
-        if let Some((_, t)) = parse_query(q) {
-            if t == "AAAA" {
+/// The query, answered "no such name" (NXDOMAIN).
+pub fn nx_reply(q: &[u8]) -> Option<Vec<u8>> {
+    let mut r = empty_reply(q)?;
+    r[3] = 0x83; // RA + NXDOMAIN
+    Some(r)
+}
+
+fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, _tcp: bool, no_aaaa: bool, no_https: bool) -> (Option<Vec<u8>>, bool) {
+    if q.len() > 12 {
+        if let Some((name, t)) = parse_query(q) {
+            if no_aaaa && t == "AAAA" {
                 return (empty_reply(q), false);
+            }
+            if no_https && (t == "HTTPS" || t == "SVCB") {
+                return (empty_reply(q), false);
+            }
+            // Firefox's canary: "this network has its own DNS, don't use
+            // DNS-over-HTTPS" — so the browser uses our DNS (notToVPN works,
+            // no lookups go around the tunnel's DNS)
+            if name.trim_end_matches('.').eq_ignore_ascii_case("use-application-dns.net") {
+                return (nx_reply(q), false);
             }
         }
     }
@@ -567,7 +583,7 @@ fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, 
 
 impl DnsServer {
     /// `ipv6`: start with IPv6 answers allowed (can be changed with `set_ipv6`).
-    pub fn start(servers: &[String], tx: Sender<DnsEvent>, bypass: Option<std::sync::Arc<crate::split::Bypass>>, ipv6: bool) -> std::io::Result<Self> {
+    pub fn start(servers: &[String], tx: Sender<DnsEvent>, bypass: Option<std::sync::Arc<crate::split::Bypass>>, ipv6: bool, no_https: bool) -> std::io::Result<Self> {
         let first = upstreams(servers);
         if first.is_empty() {
             return Err(std::io::Error::other("no upstream DNS IPs"));
@@ -598,7 +614,7 @@ impl DnsServer {
                     std::thread::spawn(move || {
                         let t0 = Instant::now();
                         let list = ups.read().unwrap().clone();
-                        let (ans, direct) = resolve(&q, &list, bypass.as_deref(), false, na);
+                        let (ans, direct) = resolve(&q, &list, bypass.as_deref(), false, na, no_https);
                         if let Some(a) = &ans {
                             let _ = sock.send_to(a, from);
                         }
@@ -623,7 +639,7 @@ impl DnsServer {
                                 if c.read_exact(&mut q).is_err() { return; }
                                 let t0 = Instant::now();
                                 let list = ups.read().unwrap().clone();
-                                let (ans, direct) = resolve(&q, &list, bypass.as_deref(), true, na);
+                                let (ans, direct) = resolve(&q, &list, bypass.as_deref(), true, na, no_https);
                                 if let Some(a) = &ans {
                                     let mut out = (a.len() as u16).to_be_bytes().to_vec();
                                     out.extend_from_slice(a);
@@ -697,6 +713,20 @@ mod tests {
     }
 
     #[test]
+    fn doh_canary_and_https_records() {
+        let canary = build_query("use-application-dns.net", 9);
+        let (a, _) = resolve(&canary, &[], None, false, false, false);
+        assert_eq!(parse_answer(&a.unwrap()).unwrap().0, "NXDOMAIN");
+        let mut q = build_query("cloudflare.com", 10);
+        let n = q.len();
+        q[n - 3] = 65; // HTTPS record
+        let (a, _) = resolve(&q, &[], None, false, false, true);
+        let a = a.unwrap();
+        assert_eq!(parse_answer(&a).unwrap().0, "NOERROR");
+        assert_eq!(&a[6..8], &[0, 0]);
+    }
+
+    #[test]
     fn empty_aaaa_reply() {
         let mut q = build_query("youtube.com", 0x0102);
         let n = q.len();
@@ -713,7 +743,7 @@ mod tests {
         assert!(ips.is_empty());
         assert_eq!(parse_query(&r).unwrap().1, "AAAA");
         // the forwarder answers AAAA itself when IPv6 is hidden (no upstream needed)
-        let (ans, direct) = resolve(&q, &[], None, false, true);
+        let (ans, direct) = resolve(&q, &[], None, false, true, false);
         assert_eq!(ans.unwrap(), r);
         assert!(!direct);
     }
@@ -759,7 +789,7 @@ mod tests {
     #[ignore] // binds 127.0.53.53:53 (root) and needs an upstream resolver
     fn server_end_to_end() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _srv = DnsServer::start(&["1.1.1.1".into()], tx, None, true).expect("bind");
+        let _srv = DnsServer::start(&["1.1.1.1".into()], tx, None, true, false).expect("bind");
         // UDP
         let c = UdpSocket::bind("127.0.0.1:0").unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

@@ -8,7 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
     pub uri: String,
@@ -17,6 +17,9 @@ pub struct Profile {
     pub up_mbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub down_mbps: Option<u32>,
+    /// key issued by the SocioCyberneering API for this computer (re-created automatically)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,11 +51,25 @@ pub struct Settings {
     pub not_to_vpn_domains: Vec<String>,
     /// DNS used for notToVPN names (reached outside the tunnel)
     pub direct_dns: Vec<String>,
+    /// notToVPN names are resolved by the router's DNS (Wi-Fi / modem);
+    /// direct_dns is only the fallback
+    pub direct_dns_wifi: bool,
     /// IPv6 through the tunnel: "auto" (check whether the server has IPv6,
     /// otherwise hide IPv6 addresses so sites load over IPv4), "on", "off".
     pub ipv6: String,
     /// Path to the hysteria core; empty = auto.
     pub core_path: String,
+    /// This computer's id for the key API (made once, a random UUID).
+    pub user_id: String,
+    /// Key API: get a key on the first run, a fresh one when it stops working.
+    pub auto_key: bool,
+    pub api_url: String,
+    pub api_key: String,
+    /// Reject QUIC/HTTP3 (UDP 443) into the tunnel: browsers use TCP, which is
+    /// faster through Hysteria and fixes endless Cloudflare checks.
+    pub block_quic: bool,
+    /// Desktop notifications (connected, key renewed, …).
+    pub notify: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +91,13 @@ impl Default for Settings {
             direct_dns: vec!["77.88.8.8".into(), "77.88.8.1".into()],
             ipv6: "auto".into(),
             core_path: String::new(),
+            user_id: String::new(),
+            direct_dns_wifi: true,
+            auto_key: true,
+            api_url: "https://api.sociocyber.site".into(),
+            api_key: "afhp98eypodhf08dy9h3nrf0yfh".into(),
+            block_quic: true,
+            notify: true,
         }
     }
 }
@@ -200,7 +224,7 @@ impl Store {
                         p.name = u.name.clone(); // duplicate: just refresh name
                         ok.push(format!("{} (already existed)", u.name));
                     } else {
-                        self.profiles.push(Profile { name: u.name.clone(), uri: raw, up_mbps: None, down_mbps: None });
+                        self.profiles.push(Profile { name: u.name.clone(), uri: raw, ..Default::default() });
                         ok.push(u.name);
                     }
                 }
@@ -208,5 +232,50 @@ impl Store {
             }
         }
         (ok, bad)
+    }
+}
+
+/// A random UUID (v4) from the kernel's RNG.
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    if b == [0u8; 16] {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1);
+        b = (t ^ ((std::process::id() as u128) << 64)).to_le_bytes();
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+impl Store {
+    /// The managed (API) key profile, if any.
+    pub fn managed(&self) -> Option<usize> {
+        self.profiles.iter().position(|p| p.managed)
+    }
+
+    /// Put the API's link in place of the old managed key (or add it).
+    pub fn set_managed(&mut self, uri: &str) -> usize {
+        let name = crate::uri::Hy2Uri::parse(uri).map(|u| u.name).unwrap_or_else(|_| "SocioCyberneering".into());
+        let name = if name.is_empty() || name.starts_with("cybervpn-") { "SocioCyberneering (auto key)".to_string() } else { name };
+        match self.managed() {
+            Some(i) => {
+                let p = &mut self.profiles[i];
+                p.uri = uri.to_string();
+                p.name = name;
+                i
+            }
+            None => {
+                self.profiles.insert(0, Profile { name, uri: uri.to_string(), managed: true, ..Default::default() });
+                if let Some(l) = self.last_used.as_mut() {
+                    *l += 1;
+                }
+                0
+            }
+        }
     }
 }

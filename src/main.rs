@@ -1,11 +1,13 @@
 //! hy2tui — Hysteria2 full-system VPN (TUN) with a btop-like terminal UI.
 
+mod api;
 mod app;
 mod core;
 mod dns;
 mod traffic;
 mod download;
 mod embedded;
+mod extras;
 mod mixed;
 mod split;
 mod net;
@@ -34,6 +36,11 @@ USAGE
                            --embedded = use the core built into hy2tui (offline)
   hy2tui reset             clean up after crashes / a closed CyberVPN: DNS,
                            leftover TUN devices and routes (also runs automatically)
+  hy2tui key               get a fresh key for this computer from the server
+  hy2tui id                show this computer's id (USER_ID)
+  hy2tui direct add D…     sites that skip the VPN (notToVPN), e.g. ozon.ru kz
+  hy2tui direct rm D…      remove them again
+  hy2tui direct list       show the list
   hy2tui help
 
 Config: ~/.config/hy2tui/config.toml
@@ -106,6 +113,60 @@ fn real_main() -> Result<()> {
             for n in &ok { println!("added: {n}"); }
             for e in &bad { eprintln!("skipped: {e}"); }
             if ok.is_empty() { bail!("no valid hy2:// link found"); }
+        }
+        Some("id") => {
+            let mut store = Store::load(&paths)?;
+            if store.settings.user_id.is_empty() {
+                store.settings.user_id = store::new_uuid();
+                store.save(&paths)?;
+            }
+            println!("{}", store.settings.user_id);
+        }
+        Some("key") => {
+            let mut store = Store::load(&paths)?;
+            if store.settings.user_id.is_empty() {
+                store.settings.user_id = store::new_uuid();
+            }
+            let st = store.settings.clone();
+            let k = if store.managed().is_some() {
+                api::recreate(&st.api_url, &st.api_key, &st.user_id).or_else(|_| api::create(&st.api_url, &st.api_key, &st.user_id))?
+            } else {
+                api::obtain(&st.api_url, &st.api_key, &st.user_id)?
+            };
+            let i = store.set_managed(&k.url);
+            store.last_used = Some(i);
+            store.save(&paths)?;
+            println!("fresh key saved as profile {} ({})", i + 1, store.profiles[i].name);
+        }
+        Some("direct") => {
+            let mut store = Store::load(&paths)?;
+            let list = &mut store.settings.not_to_vpn_domains;
+            match args.get(1).map(String::as_str) {
+                Some("add") => {
+                    for d in &args[2..] {
+                        match split::normalize(d) {
+                            Some(n) if !list.contains(&n) => { list.push(n.clone()); println!("added: {n}"); }
+                            Some(n) => println!("already there: {n}"),
+                            None => eprintln!("skipped: {d}"),
+                        }
+                    }
+                    store.settings.not_to_vpn = true;
+                    store.save(&paths)?;
+                    println!("notToVPN is on — applies on the next connect (or press b on a site in hy2tui)");
+                }
+                Some("rm") | Some("remove") => {
+                    let gone: Vec<String> = args[2..].iter().filter_map(|d| split::normalize(d)).collect();
+                    list.retain(|x| !gone.contains(x) && !gone.contains(&split::normalize(x).unwrap_or_default()));
+                    store.save(&paths)?;
+                    println!("removed: {}", gone.join(", "));
+                }
+                _ => {
+                    println!("notToVPN is {}", if store.settings.not_to_vpn { "on" } else { "off" });
+                    for d in &store.settings.not_to_vpn_domains {
+                        println!("  {d}");
+                    }
+                }
+            }
         }
         Some("list") => {
             let store = Store::load(&paths)?;

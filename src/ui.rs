@@ -130,6 +130,9 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(format!("  ⏱ {}", fmt_dur(t.elapsed().as_secs())), Style::new().fg(DIM)));
         }
         if app.status == Status::Connected {
+            let (g, c) = grade(app);
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(format!(" {g} "), Style::new().fg(Color::Black).bg(c).bold()));
             spans.push(Span::styled(format!("  ▼ {}", fmt_rate(app.disp_down)), Style::new().fg(DOWN)));
             spans.push(Span::styled(format!("  ▲ {}", fmt_rate(app.disp_up)), Style::new().fg(UP)));
         }
@@ -158,17 +161,18 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let mut s: Vec<Span> = vec![];
     match app.screen {
         Screen::Profiles => {
-            for (k, l) in [("⏎", "connect"), ("v", "paste link"), ("a", "add"), ("b", "bandwidth"),
-                           ("m", "mode"), ("D", "DNS"), ("r", "rename"), ("d", "delete"), ("x", "disconnect"), ("Tab", "dashboard"), ("q", "quit")] {
+            for (k, l) in [("⏎", "connect"), ("v", "paste link"), ("R", "new key"), ("m", "mode"), ("n", "notToVPN"), ("D", "DNS"),
+                           ("L", "health"), ("u", "usage"), ("b", "bandwidth"), ("r", "rename"), ("d", "delete"), ("Tab", "dashboard"), ("q", "quit")] {
                 s.extend(key(k, l));
             }
         }
         Screen::Dashboard => {
-            let mut keys = vec![("1-4", "tabs"), ("x", "disconnect"), ("r", "reconnect")];
+            let mut keys = vec![("1-4", "tabs"), ("s", "speed test"), ("L", "health"), ("u", "usage"), ("R", "new key"), ("x", "disconnect")];
             match app.tab {
                 Tab::Overview => keys.push(("i", "refresh IP")),
-                Tab::Connections => { keys.push(("↑↓", "scroll")); keys.push(("o", "open only")); keys.push(("C", "clear closed")); }
-                Tab::Dns | Tab::Log => { keys.push(("↑↓", "scroll")); keys.push(("C", "clear")); }
+                Tab::Connections => { keys.push(("↑↓", "scroll")); keys.push(("b", "top site → direct")); keys.push(("o", "open only")); }
+                Tab::Dns => { keys.push(("↑↓", "scroll")); keys.push(("b", "top site → direct")); keys.push(("C", "clear")); }
+                Tab::Log => { keys.push(("↑↓", "scroll")); keys.push(("C", "clear")); }
             }
             keys.extend([("Tab", "profiles"), ("?", "help"), ("q", "quit")]);
             for (k, l) in keys {
@@ -926,8 +930,11 @@ fn draw_popup(f: &mut Frame, app: &App) {
                 r,
             );
         }
+        Popup::Health => draw_health(f, app),
+        Popup::Usage => draw_usage(f, app),
+        Popup::Speed => draw_speed(f, app),
         Popup::Help => {
-            let r = centered(f.area(), 74, 27);
+            let r = centered(f.area(), 76, 34);
             f.render_widget(Clear, r);
             let h = |k: &str, d: &str| {
                 Line::from(vec![Span::styled(format!("  {k:<16}"), Style::new().fg(TITLE).bold()), Span::styled(d.to_string(), Style::new().fg(TEXT))])
@@ -942,6 +949,8 @@ fn draw_popup(f: &mut Frame, app: &App) {
                 h("n / N", "notToVPN list: edit / turn on-off"),
                 h("D", "DNS servers: add, delete, priority, reset"),
                 h("b", "bandwidth up/down Mbit/s (Brutal = faster)"),
+                h("R", "fresh key for this computer from the server"),
+                h("L / u", "health check / traffic per day"),
                 h("r / d", "rename / delete"),
                 Line::raw(""),
                 Line::styled(" dashboard", Style::new().fg(ACCENT).bold()),
@@ -950,6 +959,8 @@ fn draw_popup(f: &mut Frame, app: &App) {
                 h("x", "disconnect (DNS + routes restored)"),
                 h("r", "reconnect"),
                 h("i", "refresh exit IP"),
+                h("s", "speed test through the VPN"),
+                h("b", "connections/DNS: the top site goes direct (notToVPN)"),
                 h("↑ ↓ PgUp/Dn End", "scroll current table / follow"),
                 h("C", "clear current table"),
                 Line::raw(""),
@@ -988,8 +999,9 @@ mod render_tests {
             uri: "hy2://secretpass@vpn.example.com:45765?obfs=salamander&obfs-password=obfspw&sni=vpn.example.com#lab".into(),
             up_mbps: Some(50),
             down_mbps: Some(200),
+            ..Default::default()
         });
-        store.profiles.push(Profile { name: "backup".into(), uri: "hy2://pw@203.0.113.9:443".into(), up_mbps: None, down_mbps: None });
+        store.profiles.push(Profile { name: "backup".into(), uri: "hy2://pw@203.0.113.9:443".into(), ..Default::default() });
         App::new(Paths::detect(), store, None)
     }
 
@@ -1007,7 +1019,7 @@ mod render_tests {
             child: None,
             started: Instant::now() - Duration::from_secs(3725),
             connected_at: Some(Instant::now() - Duration::from_secs(3720)),
-            restarts: 0, reconnects: 1, next_restart: None, dns: None, dns_server: None, mixed: None, bypass: None, sysctl_restore: vec![],
+            restarts: 0, reconnects: 1, next_restart: None, dns: None, dns_server: None, mixed: None, bypass: None, sysctl_restore: vec![], quic_blocked: None,
         });
         app.status = Status::Connected;
         app.screen = Screen::Dashboard;
@@ -1055,5 +1067,163 @@ mod render_tests {
         app.status = Status::Connecting; app.tab = Tab::Overview;
         println!("{}", dump(&app, 130, 16));
         app.session = None; // avoid Drop side effects mattering
+        app.speed = Some(Ok(47.3));
+        app.usage.add(1_200_000_000, 90_000_000);
+        app.popup = Popup::Health;
+        println!("{}\n", dump(&app, 120, 30));
+        app.popup = Popup::Usage;
+        println!("{}\n", dump(&app, 120, 30));
+        app.popup = Popup::Speed;
+        println!("{}\n", dump(&app, 120, 30));
     }
+}
+
+// ---------------------------------------------------------------- extras
+
+/// Connection grade from latency and failed probes: A+ … F.
+fn grade(app: &App) -> (&'static str, Color) {
+    let st = &app.stats;
+    if st.lat_fail >= 3 {
+        return ("F", ERR);
+    }
+    let n = st.lat.len().min(10);
+    if n == 0 {
+        return ("…", DIM);
+    }
+    let last: Vec<u64> = st.lat.iter().rev().take(n).copied().collect();
+    let avg = last.iter().sum::<u64>() as f64 / n as f64;
+    let jitter = last.iter().map(|v| (*v as f64 - avg).abs()).sum::<f64>() / n as f64;
+    let score = avg + jitter * 2.0;
+    match score as u64 {
+        0..=70 => ("A+", DOWN),
+        71..=140 => ("A", DOWN),
+        141..=240 => ("B", TITLE),
+        241..=400 => ("C", WARN),
+        _ => ("D", ERR),
+    }
+}
+
+fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
+    let (m, c) = match ok {
+        Some(true) => ("✓", DOWN),
+        Some(false) => ("✗", ERR),
+        None => ("•", WARN),
+    };
+    Line::from(vec![
+        Span::styled(format!("  {m} "), Style::new().fg(c).bold()),
+        Span::styled(format!("{label:<31}"), Style::new().fg(TEXT)),
+        Span::styled(detail, Style::new().fg(DIM)),
+    ])
+}
+
+fn draw_health(f: &mut Frame, app: &App) {
+    let r = centered(f.area(), 86, 18);
+    f.render_widget(Clear, r);
+    let s = &app.store.settings;
+    let sess = app.session.as_ref();
+    let on = app.status == Status::Connected;
+    let mut l = vec![Line::styled("  Is everything protected? (live)", Style::new().fg(DIM)), Line::raw("")];
+    l.push(check(Some(on), "VPN connected", sess.map(|x| x.profile.name.clone()).unwrap_or_else(|| "off".into())));
+    l.push(if s.tun {
+        check(Some(on && crate::net::iface_exists(&s.tun_name)), "whole system (TUN)", format!("device {}", s.tun_name))
+    } else {
+        check(None, "proxy only", format!("apps must use {}", s.proxy))
+    });
+    let dns_in = sess.is_some_and(|x| x.dns.is_some());
+    l.push(check(Some(dns_in || !s.tun), "DNS through the tunnel", if dns_in { format!("{} → {}", crate::dns::LISTEN_IP, s.dns.join(", ")) } else { "system DNS".into() }));
+    let srv = sess.and_then(|x| x.dns_server.as_ref());
+    l.push(check(Some(srv.is_some()), "browser DNS-over-HTTPS off", if srv.is_some() { "Firefox told to use our DNS".into() } else { "—".into() }));
+    l.push(match srv.map(|d| d.ipv6_on()) {
+        Some(true) => check(Some(true), "IPv6", "works through the server".into()),
+        Some(false) => check(Some(true), "IPv6", "hidden (server has none) — no leaks".into()),
+        None => check(None, "IPv6", "—".into()),
+    });
+    let quic = sess.is_some_and(|x| x.quic_blocked.is_some());
+    l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "UDP 443 rejected in the tunnel".into() } else if s.block_quic { "not active".into() } else { "off in config".into() }));
+    let bp = sess.and_then(|x| x.bypass.as_ref()).map(|b| b.patterns().len());
+    l.push(check(if s.not_to_vpn { Some(bp.is_some()) } else { None }, "notToVPN", match bp {
+        Some(n) => format!("{n} domains direct, DNS of your router"),
+        None if s.not_to_vpn => "reconnect to apply".into(),
+        None => "off".into(),
+    }));
+    l.push(check(app.stats.public_ip.as_ref().map(|_| true), "exit IP", app.stats.public_ip.clone().unwrap_or_else(|| "checking…".into())));
+    let managed = app.store.managed().is_some();
+    l.push(check(if managed { Some(true) } else { None }, "own key", if managed { format!("id {}…", &s.user_id.chars().take(8).collect::<String>()) } else { "imported links only".into() }));
+    l.push(check(app.speed.as_ref().map(|r| r.is_ok()), "speed", match &app.speed {
+        Some(Ok(m)) => format!("{m:.1} Mbit/s"),
+        Some(Err(e)) => e.clone(),
+        None => "press s on the dashboard".into(),
+    }));
+    let (g, c) = grade(app);
+    l.push(Line::raw(""));
+    l.push(Line::from(vec![Span::styled("  connection grade ", Style::new().fg(DIM)), Span::styled(format!(" {g} "), Style::new().fg(Color::Black).bg(c).bold())]));
+    f.render_widget(Paragraph::new(l).block(panel("health check").border_style(Style::new().fg(ACCENT))), r);
+}
+
+fn draw_usage(f: &mut Frame, app: &App) {
+    let r = centered(f.area(), 70, 22);
+    f.render_widget(Clear, r);
+    let days = app.usage.last(14);
+    let max = days.iter().map(|(_, a, b)| a + b).max().unwrap_or(0).max(1) as f64;
+    let w = 36usize;
+    let mut l = vec![Line::raw("")];
+    for (d, a, b) in &days {
+        let n = (((a + b) as f64 / max) * w as f64).round() as usize;
+        let nd = if a + b > 0 { (n as f64 * *a as f64 / (a + b) as f64).round() as usize } else { 0 };
+        l.push(Line::from(vec![
+            Span::styled(format!("  {} ", &d[5..]), Style::new().fg(DIM)),
+            Span::styled("█".repeat(nd), Style::new().fg(DOWN)),
+            Span::styled("█".repeat(n.saturating_sub(nd)), Style::new().fg(UP)),
+            Span::styled(format!("{} {}", " ".repeat(w.saturating_sub(n) + 1), fmt_bytes((a + b) as f64)), Style::new().fg(TEXT)),
+        ]));
+    }
+    let (td, tu) = app.usage.today();
+    let month = crate::extras::today()[..7].to_string();
+    let (md, mu) = app.usage.sum(&month);
+    l.push(Line::raw(""));
+    l.push(Line::from(vec![
+        Span::styled("  today ", Style::new().fg(DIM)),
+        Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(td as f64), fmt_bytes(tu as f64)), Style::new().fg(TEXT).bold()),
+        Span::styled("    this month ", Style::new().fg(DIM)),
+        Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(md as f64), fmt_bytes(mu as f64)), Style::new().fg(TEXT).bold()),
+    ]));
+    f.render_widget(Paragraph::new(l).block(panel("traffic · last 14 days  (green ▼ download, pink ▲ upload)").border_style(Style::new().fg(ACCENT))), r);
+}
+
+fn draw_speed(f: &mut Frame, app: &App) {
+    let r = centered(f.area(), 60, 11);
+    f.render_widget(Clear, r);
+    let mut l = vec![Line::raw("")];
+    if app.speed_running {
+        let w = 40usize;
+        let pos = (app.frame as usize) % (w * 2);
+        let p = if pos < w { pos } else { w * 2 - pos };
+        let bar: String = (0..w).map(|i| if (i as i64 - p as i64).abs() < 3 { '█' } else { '·' }).collect();
+        l.push(Line::styled("   measuring download through the VPN…", Style::new().fg(TEXT)));
+        l.push(Line::raw(""));
+        l.push(Line::styled(format!("   {bar}"), Style::new().fg(ACCENT)));
+    } else {
+        match &app.speed {
+            Some(Ok(m)) => {
+                let (verdict, c) = match *m as u64 {
+                    0..=2 => ("slow — try [R] new key or another network", ERR),
+                    3..=15 => ("fine for web and music", WARN),
+                    16..=60 => ("good — HD video flies", DOWN),
+                    _ => ("excellent", DOWN),
+                };
+                l.push(Line::from(vec![
+                    Span::styled("   ▼ ", Style::new().fg(DOWN).bold()),
+                    Span::styled(format!("{m:.1} Mbit/s"), Style::new().fg(c).bold()),
+                    Span::styled(format!("   ({:.1} MB/s)", m / 8.0), Style::new().fg(DIM)),
+                ]));
+                l.push(Line::raw(""));
+                l.push(Line::styled(format!("   {verdict}"), Style::new().fg(c)));
+            }
+            Some(Err(e)) => l.push(Line::styled(format!("   ✗ {e}"), Style::new().fg(ERR))),
+            None => l.push(Line::styled("   press s to start", Style::new().fg(DIM))),
+        }
+    }
+    l.push(Line::raw(""));
+    l.push(Line::styled("   s again · any key closes", Style::new().fg(DIM)));
+    f.render_widget(Paragraph::new(l).block(panel("speed test").border_style(Style::new().fg(ACCENT))), r);
 }

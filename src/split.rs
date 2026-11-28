@@ -22,7 +22,7 @@ pub const PRESETS: &[(&str, &str)] = &[
 ];
 
 pub struct Bypass {
-    patterns: Vec<String>,
+    patterns: std::sync::RwLock<Vec<String>>,
     pub direct_dns: Vec<SocketAddr>,
     added: Mutex<HashSet<IpAddr>>,
 }
@@ -47,18 +47,28 @@ impl Bypass {
         patterns.sort();
         patterns.dedup();
         let direct_dns = direct_dns.iter().filter_map(|s| s.trim().parse::<IpAddr>().ok()).map(|ip| SocketAddr::new(ip, 53)).collect();
-        Bypass { patterns, direct_dns, added: Mutex::new(HashSet::new()) }
+        Bypass { patterns: std::sync::RwLock::new(patterns), direct_dns, added: Mutex::new(HashSet::new()) }
     }
 
-    pub fn patterns(&self) -> &[String] {
-        &self.patterns
+    pub fn patterns(&self) -> Vec<String> {
+        self.patterns.read().unwrap().clone()
+    }
+
+    /// Add a domain while connected (works at once for new lookups).
+    pub fn add_pattern(&self, d: &str) -> Option<String> {
+        let n = normalize(d)?;
+        let mut p = self.patterns.write().unwrap();
+        if !p.contains(&n) {
+            p.push(n.clone());
+        }
+        Some(n)
     }
 
     /// name is a listed domain, or inside a listed zone.
     pub fn matches(&self, name: &str) -> bool {
         let n = name.trim_end_matches('.').to_lowercase();
         let n = idna::domain_to_ascii(&n).unwrap_or(n);
-        self.patterns.iter().any(|p| n == *p || (n.len() > p.len() && n.ends_with(p.as_str()) && n.as_bytes()[n.len() - p.len() - 1] == b'.'))
+        self.patterns.read().unwrap().iter().any(|p| n == *p || (n.len() > p.len() && n.ends_with(p.as_str()) && n.as_bytes()[n.len() - p.len() - 1] == b'.'))
     }
 
     /// Route these IPs outside the tunnel. Returns the newly added ones.

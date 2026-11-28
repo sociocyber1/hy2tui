@@ -217,6 +217,47 @@ pub fn default_route() -> Option<String> {
     best.map(|(_, s)| s)
 }
 
+/// Reject QUIC (UDP 443) into the tunnel. Browsers then fall back to TCP
+/// at once: faster through Hysteria, and Cloudflare checks stop hanging.
+pub fn quic_block(tun: &str, on: bool) -> bool {
+    let run = |tool: &str, args: &[&str]| std::process::Command::new(tool).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let mut ok = false;
+    for tool in ["iptables", "ip6tables"] {
+        let rule = ["OUTPUT", "-o", tun, "-p", "udp", "--dport", "443", "-j", "REJECT"];
+        let mut check = vec!["-w", "-C"];
+        check.extend_from_slice(&rule);
+        if on {
+            if !run(tool, &check) {
+                let mut add = vec!["-w", "-I"];
+                add.extend_from_slice(&rule);
+                ok |= run(tool, &add);
+            } else {
+                ok = true;
+            }
+        } else {
+            let mut del = vec!["-w", "-D"];
+            del.extend_from_slice(&rule);
+            while run(tool, &del) {}
+        }
+    }
+    ok
+}
+
+/// DNS servers of the network itself (router / modem), from resolv.conf —
+/// or from our saved copy while hy2tui's DNS is in place.
+pub fn system_dns() -> Vec<String> {
+    let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
+    let mut text = read(RESOLV);
+    if text.contains(MARK) || text.contains(crate::dns::LISTEN_IP) {
+        text = read(&bak_file().to_string_lossy());
+    }
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.parse::<std::net::IpAddr>().is_ok() && v != crate::dns::LISTEN_IP)
+        .collect()
+}
+
 pub fn iface_exists(name: &str) -> bool {
     Path::new("/sys/class/net").join(name).exists()
 }
@@ -413,6 +454,7 @@ pub fn network_reset(own_tun: &str) -> Vec<String> {
         return log;
     }
     reset_dns(&mut log);
+    quic_block(own_tun, false);
     cleanup_routes(&[own_tun, "hytun", "cybervpn"], &mut log);
     log
 }
@@ -478,4 +520,22 @@ mod reset_tests {
         assert!(log2.is_empty());
         let _ = fs::remove_dir_all(d);
     }
+}
+
+/// Desktop notification (also from root: sent into the real user's session).
+pub fn notify(title: &str, body: &str) {
+    use std::process::{Command, Stdio};
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let mut c = match (crate::store::is_root(), std::env::var("SUDO_USER"), std::env::var("SUDO_UID")) {
+            (true, Ok(user), Ok(uid)) => {
+                let mut c = Command::new("sudo");
+                c.args(["-u", &user, "env", &format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"), "notify-send"]);
+                c
+            }
+            _ => Command::new("notify-send"),
+        };
+        c.args(["-a", "hy2tui", "-i", "network-vpn", &title, &body]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let _ = c.status();
+    });
 }
