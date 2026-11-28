@@ -1,5 +1,4 @@
-## hy2tui v0.2.3 — Discord voice
+## hy2tui v0.2.4 — A/B test for calls
 
-- **Discord no longer leaks out of the tunnel through shared IPs.** Cloudflare puts thousands of sites on one IP. When a `.ru` site from notToVPN shared an IP with `discord.com` / `gateway.discord.gg`, that IP was routed directly → the ISP blocked it → Discord's gateway dropped and voice reconnected over and over, while video streams kept playing. Now the addresses of call services (Discord, Telegram, WhatsApp, Zoom…) always stay in the tunnel, and the QUIC→TCP switch never touches them.
-- **New "Discord route" check** in the health window (`L`, `v` to repeat): shows whether every Discord address goes through the tunnel and how fast the gateway answers.
-- Includes 0.2.2: the watchdog no longer restarts a busy tunnel, bigger QUIC windows, keepalive 5 s, voice quality test (loss / jitter).
+- **`sudo hy2tui plain`** — runs the bare hysteria core in TUN mode with the same key, without anything of hy2tui around it (no DNS forwarder, no QUIC/notToVPN rules, no watchdog; DNS 1.1.1.1 through the tunnel). Ctrl+C stops it and restores DNS. If a Discord call works in `plain` but not in the normal mode, the problem is in hy2tui; if it fails in both, it is the server or the ISP.
+- Includes 0.2.3: call-service IPs (Discord, Telegram…) never leave the tunnel through shared Cloudflare IPs; "Discord route" check in health (`L`).

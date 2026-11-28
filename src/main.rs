@@ -28,6 +28,8 @@ USAGE
   hy2tui connect [N]       open the TUI and connect to profile N (default: last used)
   hy2tui --proxy-only      switch to proxy-only mode (no root): browsers use
                            SOCKS5/HTTP 127.0.0.1:2080, nothing else changes
+  hy2tui plain [N]         A/B test for calls: the bare hysteria core in TUN
+                           mode, without hy2tui's DNS, rules and watchdog
   hy2tui add [LINK…]       add hy2:// links (no args = read clipboard)
   hy2tui list              list profiles
   hy2tui install-core [-j N] [--proxy URL] [--force] [--embedded]
@@ -210,6 +212,41 @@ fn real_main() -> Result<()> {
             for l in log {
                 println!("{l}");
             }
+        }
+        Some("plain") => {
+            // A/B test: the bare hysteria core in TUN mode with nothing of
+            // hy2tui around it — no DNS forwarder, no QUIC/notToVPN rules,
+            // no watchdog. If calls work here but not in hy2tui, it's us.
+            elevate()?;
+            let store = Store::load(&paths)?;
+            let idx = args.get(1).and_then(|n| n.parse::<usize>().ok()).map(|n| n.saturating_sub(1)).or(store.last_used).unwrap_or(0);
+            let Some(profile) = store.profiles.get(idx).cloned() else { bail!("no profile #{} (hy2tui list)", idx + 1) };
+            let uri = uri::Hy2Uri::parse(&profile.uri)?;
+            let ips = net::resolve(&uri.host)?;
+            let Some(core_path) = ensure_core(&paths, &store)? else { bail!("no hysteria core") };
+            let mut s = store.settings.clone();
+            s.tun = true;
+            let cfg = core::build_config(&profile, &uri, &s, &ips, None);
+            let cfg_path = core::write_config(&cfg)?;
+            let dns = net::DnsGuard::apply(&["1.1.1.1".to_string(), "8.8.8.8".to_string()])
+                .map_err(|e| eprintln!("warning: cannot set DNS ({e}); keeping the system DNS"))
+                .ok();
+            eprintln!("plain mode: bare hysteria core, profile \"{}\", DNS 1.1.1.1 through the tunnel.", profile.name);
+            eprintln!("Try the Discord call now. Ctrl+C to stop (DNS is restored).\n");
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN); }
+            let mut cmd = std::process::Command::new(&core_path);
+            cmd.args(["client", "-c"]).arg(&cfg_path).env("HYSTERIA_DISABLE_UPDATE_CHECK", "true");
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+            let st = cmd.status();
+            drop(dns);
+            let _ = std::fs::remove_file(&cfg_path);
+            eprintln!("\nstopped ({}); DNS restored", st.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
         }
         Some("connect") | Some("--proxy-only") | None => {
             let mut store = Store::load(&paths)?;
