@@ -211,6 +211,13 @@ pub fn empty_reply(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
+/// Does UDP get through the tunnel? (Voice calls, Discord, games need it.)
+/// Plain DNS over UDP only — no TCP fallback.
+pub fn udp_works() -> bool {
+    let up: Vec<SocketAddr> = ["1.1.1.1:53", "8.8.8.8:53"].iter().map(|a| a.parse().unwrap()).collect();
+    (0..2).any(|i| ask_udp(&build_query("discord.com", 0x5150 + i), &up).is_some())
+}
+
 /// Does IPv6 work through the tunnel? Asks public resolvers over TCP:
 /// Some(true) = yes, Some(false) = IPv4 works but IPv6 doesn't,
 /// None = can't tell (IPv4 is down too).
@@ -551,6 +558,11 @@ fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, 
     }
     let direct = bypass.is_some_and(|b| parse_query(q).is_some_and(|(n, _)| b.matches(&n) && !b.direct_dns.is_empty()));
     if let Some(hit) = cache_get(q, direct) {
+        if parse_query(q).is_some_and(|(n, _)| crate::net::is_realtime(&n)) {
+            if let Some((_, ips, _)) = parse_answer(&hit) {
+                crate::net::quic_exempt(&ips);
+            }
+        }
         if let Some(b) = bypass.filter(|_| direct) {
             if let Some((_, ips, _)) = parse_answer(&hit) {
                 b.add_ips(&ips); // already routed; re-adds only if rules were reset
@@ -565,6 +577,18 @@ fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, 
         }
         a
     };
+    // calls (Discord voice, Go Live…): keep UDP 443 open to their servers
+    if let Some((name, _)) = parse_query(q) {
+        if crate::net::is_realtime(&name) {
+            let a = cache_get(q, direct).or_else(|| ask(ups));
+            if let Some((_, ips, _)) = a.as_deref().and_then(parse_answer) {
+                crate::net::quic_exempt(&ips);
+            }
+            if !direct {
+                return (a, false);
+            }
+        }
+    }
     if let Some(b) = bypass {
         if let Some((name, _)) = parse_query(q) {
             if b.matches(&name) && !b.direct_dns.is_empty() {

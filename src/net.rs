@@ -219,8 +219,51 @@ pub fn default_route() -> Option<String> {
 
 /// Reject QUIC (UDP 443) into the tunnel. Browsers then fall back to TCP
 /// at once: faster through Hysteria, and Cloudflare checks stop hanging.
+fn ipt(tool: &str, args: &[&str]) -> bool {
+    std::process::Command::new(tool).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// While QUIC is blocked: apps that need UDP 443 for calls (Discord voice,
+/// Go Live, Telegram/WhatsApp calls, Google Meet…) keep it. Their servers'
+/// addresses come from our DNS and are let through here.
+static UDP443_OK: std::sync::Mutex<Option<(String, std::collections::HashSet<std::net::IpAddr>)>> = std::sync::Mutex::new(None);
+
+/// Real-time apps whose UDP must never be blocked.
+pub const REALTIME: &[&str] = &[
+    "discord.media", "discord.gg", "discord.com", "discordapp.com", "discordapp.net", "discord.co",
+    "telegram.org", "t.me", "whatsapp.net", "whatsapp.com", "meet.google.com", "turn.l.google.com",
+    "zoom.us", "teams.microsoft.com", "skype.com", "steamserver.net", "valve.net",
+];
+
+pub fn is_realtime(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    REALTIME.iter().any(|d| n == *d || n.ends_with(&format!(".{d}")))
+}
+
+/// Let UDP 443 to these addresses through the QUIC block.
+pub fn quic_exempt(ips: &[std::net::IpAddr]) {
+    let mut g = UDP443_OK.lock().unwrap();
+    let Some((tun, set)) = g.as_mut() else { return };
+    for ip in ips {
+        if set.insert(*ip) {
+            let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
+            ipt(tool, &["-w", "-I", "OUTPUT", "1", "-o", tun, "-d", &ip.to_string(), "-p", "udp", "--dport", "443", "-j", "ACCEPT"]);
+        }
+    }
+}
+
 pub fn quic_block(tun: &str, on: bool) -> bool {
-    let run = |tool: &str, args: &[&str]| std::process::Command::new(tool).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    let run = ipt;
+    // forget / remove the exemptions of the last session
+    if let Some((t, set)) = UDP443_OK.lock().unwrap().take() {
+        for ip in set {
+            let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
+            while ipt(tool, &["-w", "-D", "OUTPUT", "-o", &t, "-d", &ip.to_string(), "-p", "udp", "--dport", "443", "-j", "ACCEPT"]) {}
+        }
+    }
+    if on {
+        *UDP443_OK.lock().unwrap() = Some((tun.to_string(), Default::default()));
+    }
     let mut ok = false;
     for tool in ["iptables", "ip6tables"] {
         let rule = ["OUTPUT", "-o", tun, "-p", "udp", "--dport", "443", "-j", "REJECT"];
@@ -470,6 +513,19 @@ pub fn tun_preflight(own_tun: &str, other_tuns: &[&str]) -> anyhow::Result<Vec<S
     tuns.extend_from_slice(other_tuns);
     cleanup_routes(&tuns, &mut log);
     Ok(log)
+}
+
+#[cfg(test)]
+mod realtime_tests {
+    #[test]
+    fn calls_keep_udp() {
+        for n in ["rotterdam1234.discord.media", "discord.com.", "gateway.discord.gg", "media.discordapp.net"] {
+            assert!(super::is_realtime(n), "{n}");
+        }
+        for n in ["youtube.com", "notdiscord.com", "cloudflare.com"] {
+            assert!(!super::is_realtime(n), "{n}");
+        }
+    }
 }
 
 #[cfg(test)]

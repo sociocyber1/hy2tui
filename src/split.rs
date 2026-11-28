@@ -54,6 +54,14 @@ impl Bypass {
         self.patterns.read().unwrap().clone()
     }
 
+    /// Remove a domain while connected (sites already opened keep their
+    /// direct route until reconnect).
+    pub fn remove_pattern(&self, d: &str) {
+        if let Some(n) = normalize(d) {
+            self.patterns.write().unwrap().retain(|p| *p != n);
+        }
+    }
+
     /// Add a domain while connected (works at once for new lookups).
     pub fn add_pattern(&self, d: &str) -> Option<String> {
         let n = normalize(d)?;

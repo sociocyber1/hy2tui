@@ -38,7 +38,7 @@ pub enum Screen { Profiles, Dashboard }
 pub enum Status { Disconnected, Connecting, Connected, Reconnecting(u32), Failed(String) }
 
 #[derive(Clone)]
-pub enum InputKind { AddUri, Bandwidth(usize), Rename(usize), NotToVpn }
+pub enum InputKind { AddUri, Bandwidth(usize), Rename(usize) }
 
 pub enum Popup {
     None,
@@ -47,6 +47,8 @@ pub enum Popup {
     Input { kind: InputKind, title: String, hint: String, buf: String },
     Confirm { text: String, idx: usize },
     Help,
+    /// notToVPN white list: sites that skip the VPN
+    Direct { sel: usize, adding: Option<String> },
     /// health check: is everything protected?
     Health,
     /// traffic per day
@@ -128,7 +130,7 @@ pub struct Stats {
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp(bool) }
 
 pub struct App {
     pub paths: Paths,
@@ -169,6 +171,9 @@ pub struct App {
     auto_repaired: bool,
     /// watchdog: when the last automatic repair ran, and how many in a row
     last_repair: Option<Instant>,
+    /// UDP through the tunnel works? (checked once per connection)
+    pub udp_ok: Option<bool>,
+    udp_checked: bool,
     /// speed test: running?, last result (Mbit/s)
     pub speed_running: bool,
     pub speed: Option<Result<f64, String>>,
@@ -219,7 +224,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, speed_running: false, speed: None, usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, udp_ok: None, udp_checked: false, speed_running: false, speed: None, usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -451,6 +456,8 @@ impl App {
 
     pub fn disconnect(&mut self) {
         self.retry_connect = None;
+        self.udp_checked = false;
+        self.udp_ok = None;
         self.count_usage(true);
         if self.session.take().is_some() {
             self.log(Level::Info, "disconnected; DNS and routes restored");
@@ -704,6 +711,10 @@ impl App {
                 self.status = Status::Connected;
                 self.auto_repaired = false;
                 self.last_ip = None; // refresh exit IP now
+                // does UDP get through? (voice calls, Discord, games)
+                if self.store.settings.tun {
+                    sess_udp_check(&self.probe_tx, &mut self.udp_checked);
+                }
                 // does the server have IPv6? if not, hide IPv6 addresses
                 if self.store.settings.ipv6 == "auto" && self.session.as_ref().is_some_and(|s| s.dns_server.is_some()) {
                     let tx = self.probe_tx.clone();
@@ -777,6 +788,15 @@ impl App {
                     self.dns_times.extend(v);
                 }
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
+                Probe::Udp(ok) => {
+                    self.udp_ok = Some(ok);
+                    if ok {
+                        self.log(Level::Info, "UDP works through the server (voice calls, Discord, games)");
+                    } else {
+                        self.log(Level::Warn, "UDP does NOT get through the server: voice calls, Discord voice/streams and games won't work — UDP must be enabled for this key on the server");
+                        self.toast("Server doesn't pass UDP: Discord voice/calls won't work (server setting)", true);
+                    }
+                }
                 Probe::Speed(r) => {
                     self.speed_running = false;
                     if let Ok(m) = &r {
@@ -1020,6 +1040,10 @@ impl App {
         // popups first
         match std::mem::replace(&mut self.popup, Popup::None) {
             Popup::Help | Popup::Health | Popup::Usage => return,
+            Popup::Direct { sel, adding } => {
+                self.key_direct(k, sel, adding);
+                return;
+            }
             Popup::Speed => {
                 if k.code == KeyCode::Char('s') {
                     self.start_speed_test(); // again
@@ -1130,14 +1154,7 @@ impl App {
                 self.save();
                 self.toast(msg, false);
             }
-            KeyCode::Char('n') => {
-                self.popup = Popup::Input {
-                    kind: InputKind::NotToVpn,
-                    title: " notToVPN — domains & zones outside the tunnel ".into(),
-                    hint: "comma-separated: zones (ru, рф, kz, ua) or domains (gosuslugi.ru). [N] turns it on/off".into(),
-                    buf: self.store.settings.not_to_vpn_domains.join(", "),
-                };
-            }
+            KeyCode::Char('n') => self.popup = Popup::Direct { sel: 0, adding: None },
             KeyCode::Char('a') => {
                 self.popup = Popup::Input {
                     kind: InputKind::AddUri,
@@ -1221,6 +1238,81 @@ impl App {
             KeyCode::Esc => self.screen = Screen::Profiles,
             _ => {}
         }
+    }
+
+    /// notToVPN white list manager.
+    fn key_direct(&mut self, k: KeyEvent, mut sel: usize, adding: Option<String>) {
+        let live = |app: &App| app.session.as_ref().and_then(|s| s.bypass.clone());
+        if let Some(mut buf) = adding {
+            match k.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let mut added = vec![];
+                    for tok in buf.split([',', ' ', ';', '\n']).map(str::trim).filter(|t| !t.is_empty()) {
+                        if let Some(n) = crate::split::normalize(tok) {
+                            if !self.store.settings.not_to_vpn_domains.iter().any(|d| crate::split::normalize(d).as_deref() == Some(n.as_str())) {
+                                self.store.settings.not_to_vpn_domains.push(n.clone());
+                                if let Some(b) = live(self) {
+                                    b.add_pattern(&n);
+                                }
+                                added.push(n);
+                            }
+                        }
+                    }
+                    if !added.is_empty() {
+                        self.store.settings.not_to_vpn = true;
+                        sel = self.store.settings.not_to_vpn_domains.len() - 1;
+                        self.save();
+                        let how = if live(self).is_some() { "now direct" } else { "direct from the next connect" };
+                        self.toast(format!("{} — {how}", added.join(", ")), false);
+                    }
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    self.popup = Popup::Direct { sel, adding: Some(buf) };
+                    return;
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    self.popup = Popup::Direct { sel, adding: Some(buf) };
+                    return;
+                }
+                _ => {
+                    self.popup = Popup::Direct { sel, adding: Some(buf) };
+                    return;
+                }
+            }
+            self.popup = Popup::Direct { sel, adding: None };
+            return;
+        }
+        let n = self.store.settings.not_to_vpn_domains.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return,
+            KeyCode::Up | KeyCode::Char('k') => sel = sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => sel = (sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('a') | KeyCode::Insert => {
+                self.popup = Popup::Direct { sel, adding: Some(String::new()) };
+                return;
+            }
+            KeyCode::Char('d') | KeyCode::Delete if sel < n => {
+                let gone = self.store.settings.not_to_vpn_domains.remove(sel);
+                if let Some(b) = live(self) {
+                    b.remove_pattern(&gone);
+                }
+                sel = sel.min(self.store.settings.not_to_vpn_domains.len().saturating_sub(1));
+                self.save();
+                self.toast(format!("{gone} goes through the VPN again"), false);
+            }
+            KeyCode::Char('N') | KeyCode::Char(' ') => {
+                let st = &mut self.store.settings;
+                st.not_to_vpn = !st.not_to_vpn;
+                let on = st.not_to_vpn;
+                self.save();
+                self.toast(if on { "notToVPN on — reconnect to apply" } else { "notToVPN off — everything through the VPN after reconnect" }, false);
+            }
+            _ => {}
+        }
+        self.popup = Popup::Direct { sel, adding: None };
     }
 
     /// Save the DNS list and hand it to the running forwarder (no reconnect needed).
@@ -1376,18 +1468,6 @@ impl App {
     fn submit_input(&mut self, kind: InputKind, buf: String) {
         match kind {
             InputKind::AddUri => self.add_text(&buf),
-            InputKind::NotToVpn => {
-                let list: Vec<String> = buf
-                    .split([',', ' ', ';', '\n'])
-                    .filter_map(crate::split::normalize)
-                    .map(|d| idna::domain_to_unicode(&d).0)
-                    .collect();
-                let n = list.len();
-                self.store.settings.not_to_vpn_domains = list;
-                self.save();
-                let state = if self.store.settings.not_to_vpn { "on" } else { "off — press N to turn on" };
-                self.toast(format!("notToVPN: {n} entries saved ({state}); reconnect to apply"), false);
-            }
             InputKind::Rename(i) => {
                 let name = buf.trim();
                 if !name.is_empty() {
@@ -1482,4 +1562,18 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
     app.disconnect(); // kills core, restores DNS + sysctl
     ui::restore_terminal(&mut terminal)?;
     res
+}
+
+/// Start the one-per-connection UDP check (after the tunnel is up).
+fn sess_udp_check(tx: &Sender<Probe>, done: &mut bool) -> bool {
+    if *done {
+        return false;
+    }
+    *done = true;
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = tx.send(Probe::Udp(crate::dns::udp_works()));
+    });
+    true
 }

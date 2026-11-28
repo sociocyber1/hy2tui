@@ -931,6 +931,7 @@ fn draw_popup(f: &mut Frame, app: &App) {
             );
         }
         Popup::Health => draw_health(f, app),
+        Popup::Direct { sel, adding } => draw_direct(f, app, *sel, adding.as_deref()),
         Popup::Usage => draw_usage(f, app),
         Popup::Speed => draw_speed(f, app),
         Popup::Help => {
@@ -946,7 +947,7 @@ fn draw_popup(f: &mut Frame, app: &App) {
                 h("Ctrl+Shift+V", "paste anywhere — links are added instantly"),
                 h("a", "add by typing / pasting into a box"),
                 h("m", "mode: TUN+proxy / proxy only / TUN only"),
-                h("n / N", "notToVPN list: edit / turn on-off"),
+                h("n / N", "notToVPN white list: add, delete / turn on-off"),
                 h("D", "DNS servers: add, delete, priority, reset"),
                 h("b", "bandwidth up/down Mbit/s (Brutal = faster)"),
                 h("R", "fresh key for this computer from the server"),
@@ -1075,6 +1076,10 @@ mod render_tests {
         println!("{}\n", dump(&app, 120, 30));
         app.popup = Popup::Speed;
         println!("{}\n", dump(&app, 120, 30));
+        app.store.settings.not_to_vpn = true;
+        app.store.settings.not_to_vpn_domains = vec!["ru".into(), "example.com".into(), "gosuslugi.ru".into()];
+        app.popup = Popup::Direct { sel: 1, adding: None };
+        println!("{}\n", dump(&app, 120, 30));
     }
 }
 
@@ -1117,7 +1122,7 @@ fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
 }
 
 fn draw_health(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 86, 18);
+    let r = centered(f.area(), 86, 19);
     f.render_widget(Clear, r);
     let s = &app.store.settings;
     let sess = app.session.as_ref();
@@ -1138,8 +1143,13 @@ fn draw_health(f: &mut Frame, app: &App) {
         Some(false) => check(Some(true), "IPv6", "hidden (server has none) — no leaks".into()),
         None => check(None, "IPv6", "—".into()),
     });
+    l.push(check(app.udp_ok, "UDP (calls, Discord, games)", match app.udp_ok {
+        Some(true) => "goes through the server".into(),
+        Some(false) => "blocked by the server — enable UDP there".into(),
+        None => "checking…".into(),
+    }));
     let quic = sess.is_some_and(|x| x.quic_blocked.is_some());
-    l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "UDP 443 rejected in the tunnel".into() } else if s.block_quic { "not active".into() } else { "off in config".into() }));
+    l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "web HTTP/3 → TCP; Discord & calls keep UDP".into() } else if s.block_quic { "not active".into() } else { "off in config".into() }));
     let bp = sess.and_then(|x| x.bypass.as_ref()).map(|b| b.patterns().len());
     l.push(check(if s.not_to_vpn { Some(bp.is_some()) } else { None }, "notToVPN", match bp {
         Some(n) => format!("{n} domains direct, DNS of your router"),
@@ -1226,4 +1236,58 @@ fn draw_speed(f: &mut Frame, app: &App) {
     l.push(Line::raw(""));
     l.push(Line::styled("   s again · any key closes", Style::new().fg(DIM)));
     f.render_widget(Paragraph::new(l).block(panel("speed test").border_style(Style::new().fg(ACCENT))), r);
+}
+
+fn draw_direct(f: &mut Frame, app: &App, sel: usize, adding: Option<&str>) {
+    let s = &app.store.settings;
+    let list = &s.not_to_vpn_domains;
+    let h = (list.len() as u16 + 10).min(f.area().height.saturating_sub(2));
+    let r = centered(f.area(), 74, h);
+    f.render_widget(Clear, r);
+    let live = app.session.as_ref().is_some_and(|x| x.bypass.is_some());
+    let mut l = vec![
+        Line::from(vec![
+            Span::styled("  status ", Style::new().fg(DIM)),
+            if s.not_to_vpn {
+                Span::styled(" ON ", Style::new().fg(Color::Black).bg(DOWN).bold())
+            } else {
+                Span::styled(" OFF ", Style::new().fg(Color::Black).bg(DIM).bold())
+            },
+            Span::styled(
+                if live { "   applies right away" } else { "   applies on the next connect" },
+                Style::new().fg(DIM),
+            ),
+        ]),
+        Line::styled("  These sites skip the VPN (direct, router DNS). The rest stays protected.", Style::new().fg(DIM)),
+        Line::raw(""),
+    ];
+    if list.is_empty() {
+        l.push(Line::styled("   (empty — press a to add example.com or a zone like kz)", Style::new().fg(DIM)));
+    }
+    for (i, d) in list.iter().enumerate() {
+        let zone = !d.contains('.');
+        let st = if i == sel && adding.is_none() { Style::new().fg(Color::Black).bg(TITLE).bold() } else { Style::new().fg(TEXT) };
+        l.push(Line::from(vec![
+            Span::styled(if i == sel { "  ▶ " } else { "    " }, Style::new().fg(ACCENT)),
+            Span::styled(format!(" {d:<32} "), st),
+            Span::styled(if zone { format!("  zone: every *.{d}") } else { format!("  site + *.{d}") }, Style::new().fg(DIM)),
+        ]));
+    }
+    l.push(Line::raw(""));
+    if let Some(buf) = adding {
+        l.push(Line::from(vec![
+            Span::styled("  add: ", Style::new().fg(ACCENT).bold()),
+            Span::styled(buf.to_string(), Style::new().fg(TEXT)),
+            Span::styled("█", Style::new().fg(ACCENT)),
+        ]));
+        l.push(Line::styled("  example.com, gosuslugi.ru, kz … (several: spaces or commas) — Enter", Style::new().fg(DIM)));
+    } else {
+        let mut keys = vec![];
+        for (k, d) in [("a", "add"), ("d", "delete"), ("N", "on / off"), ("Esc", "close")] {
+            keys.extend(key(k, d));
+        }
+        l.push(Line::from(keys));
+        l.push(Line::styled("  tip: on Connections / DNS, b sends the site in the top row here", Style::new().fg(DIM)));
+    }
+    f.render_widget(Paragraph::new(l).block(panel("notToVPN — white list").border_style(Style::new().fg(ACCENT))), r);
 }
