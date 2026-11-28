@@ -235,6 +235,20 @@ pub fn build_config(p: &Profile, u: &Hy2Uri, s: &Settings, server_ips: &[IpAddr]
         cfg.insert("bandwidth".into(), Value::Object(bw));
     }
     cfg.insert("fastOpen".into(), json!(s.fast_open));
+    // keep the tunnel alive through ISP NATs (they drop idle UDP mappings),
+    // bigger windows for streams; MTU discovery for fewer fragmented packets
+    cfg.insert(
+        "quic".into(),
+        json!({
+            "initStreamReceiveWindow": 16777216,
+            "maxStreamReceiveWindow": 16777216,
+            "initConnReceiveWindow": 33554432,
+            "maxConnReceiveWindow": 33554432,
+            "keepAlivePeriod": "5s",
+            "maxIdleTimeout": "30s",
+            "disablePathMTUDiscovery": false
+        }),
+    );
     if let Some((socks, http)) = proxy_ports {
         cfg.insert("socks5".into(), json!({ "listen": format!("127.0.0.1:{socks}") }));
         cfg.insert("http".into(), json!({ "listen": format!("127.0.0.1:{http}") }));

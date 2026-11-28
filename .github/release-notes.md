@@ -1,13 +1,7 @@
-**hy2tui 0.2.1**
+## hy2tui v0.2.2 — Discord: голос и стримы
 
-### Fixed
-- **Typing in fields:** Backspace (also when the terminal sends Ctrl+H/DEL), holding it down, Ctrl+W (word), Ctrl+U (all), paste — in every input.
-- **Discord voice, Go Live, streams, calls:** HTTP/3 → TCP now applies only to web sites; voice servers keep UDP. A STUN check after connecting shows in `L` whether the server passes UDP at all (if not, Discord shows "RTC connecting / No route" — a server setting). `q` in `L` toggles HTTP/3 → TCP live.
-- **Speed test:** live speedometer, several test servers (Cloudflare, Hetzner, OVH, Tele2), clear errors.
-
-### New
-- **`+` anywhere:** add a site to the white list at once (paste a full link — it becomes the domain).
-- **Traffic graphs** (`u`): last 24 hours, 30 days, 12 months — animated bars, local time.
-
-### Download
-`hy2tui-linux-x86_64` — `chmod +x hy2tui-linux-x86_64 && sudo install -m755 hy2tui-linux-x86_64 /usr/local/bin/hy2tui`
+- **Звонки больше не рвутся из-за самого hy2tui.** Сторож «мёртвой связи» раньше мог перезапустить туннель под нагрузкой (во время стрима пинг растёт). Теперь он срабатывает, только когда трафик совсем не идёт.
+- **QUIC-туннель настроен под длинные потоки:** окна 16/32 МБ (стрим не упирается в окно), keepalive каждые 5 с (NAT провайдера не забывает UDP-сессию), idle-timeout 30 с.
+- **Проверка качества голоса** в окне здоровья (`L`): 40 STUN-пингов через туннель → потери %, задержка и джиттер. Запускается сама после подключения, `v` — повторить.
+  - потери < 3 % и джиттер < 30 мс — звонки нормальные;
+  - больше — провайдер режет UDP: задайте bandwidth (Brutal) в профиле и включите port hopping на сервере (порт-диапазон в ссылке, напр. `:20000-50000`).

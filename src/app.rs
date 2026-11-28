@@ -130,7 +130,7 @@ pub struct Stats {
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)), Voice(Option<(f64, f64, f64)>) }
 
 pub struct App {
     pub paths: Paths,
@@ -173,6 +173,9 @@ pub struct App {
     last_repair: Option<Instant>,
     /// UDP through the tunnel works? (checked once per connection)
     pub udp_ok: Option<(bool, bool)>,
+    /// voice quality through the tunnel: (loss %, rtt ms, jitter ms); testing?
+    pub voice: Option<(f64, f64, f64)>,
+    pub voice_testing: bool,
     udp_checked: bool,
     /// speed test: running?, last result (Mbit/s)
     pub speed_running: bool,
@@ -225,7 +228,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -506,6 +509,16 @@ impl App {
         std::thread::spawn(move || { let _ = tx.send(Probe::Speed(crate::extras::speed_test(via, p))); });
     }
 
+    /// Measure call quality (loss, jitter) through the tunnel.
+    pub fn start_voice_test(&mut self) {
+        if self.voice_testing || self.session.is_none() || !self.store.settings.tun {
+            return;
+        }
+        self.voice_testing = true;
+        let tx = self.probe_tx.clone();
+        std::thread::spawn(move || { let _ = tx.send(Probe::Voice(crate::dns::voice_quality())); });
+    }
+
     /// [q] in the health check: web HTTP/3 → TCP on/off, live.
     fn toggle_quic(&mut self) {
         let st = &mut self.store.settings;
@@ -699,7 +712,10 @@ impl App {
             Some("the TUN device was not created")
         } else if matches!(self.status, Status::Connecting | Status::Reconnecting(_)) && up > Duration::from_secs(25) && sess.connected_at.is_none() {
             Some("still not connected after 25 s")
-        } else if self.status == Status::Connected && self.stats.lat_fail >= 5 {
+        } else if self.status == Status::Connected && self.stats.lat_fail >= 8 && self.disp_down < 2048.0 && self.disp_up < 2048.0 {
+            // only when really nothing flows: a busy link (Discord stream,
+            // big download) can delay our probe, and a reconnect would cut
+            // every call
             Some("connected, but nothing gets through")
         } else {
             None
@@ -807,8 +823,18 @@ impl App {
                     self.dns_times.extend(v);
                 }
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
+                Probe::Voice(v) => {
+                    self.voice_testing = false;
+                    self.voice = v;
+                    if let Some((loss, rtt, jit)) = v {
+                        self.log(Level::Info, format!("voice test: loss {loss:.0}%, round trip {rtt:.0} ms, jitter {jit:.0} ms"));
+                    }
+                }
                 Probe::Udp((dns, stun)) => {
                     self.udp_ok = Some((dns, stun));
+                    if stun {
+                        self.start_voice_test();
+                    }
                     match (dns, stun) {
                         (_, true) => self.log(Level::Info, "UDP works through the server (voice calls, Discord, games)"),
                         (true, false) => {
@@ -1073,6 +1099,9 @@ impl App {
             Popup::Health => {
                 if k.code == KeyCode::Char('q') {
                     self.toggle_quic();
+                    self.popup = Popup::Health;
+                } else if k.code == KeyCode::Char('v') {
+                    self.start_voice_test();
                     self.popup = Popup::Health;
                 }
                 return;

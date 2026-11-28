@@ -221,6 +221,47 @@ pub fn udp_works() -> (bool, bool) {
     (dns, stun)
 }
 
+/// Voice quality through the tunnel, the way a call sees it: 40 STUN
+/// pings, 50 ms apart. (loss %, average round trip ms, jitter ms).
+pub fn voice_quality() -> Option<(f64, f64, f64)> {
+    use std::net::ToSocketAddrs;
+    let addr = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"]
+        .iter()
+        .find_map(|h| h.to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())))?;
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(5))).ok()?;
+    let n = 40u8;
+    let mut sent: Vec<Instant> = vec![];
+    let mut rtt: Vec<Option<f64>> = vec![None; n as usize];
+    let mut buf = [0u8; 512];
+    let deadline = |i: usize| Instant::now() + Duration::from_millis(if i + 1 == n as usize { 1500 } else { 50 });
+    for i in 0..n {
+        let mut req = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42, 0x68, 0x79, 0x32, 0x74];
+        req.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, i]);
+        sent.push(Instant::now());
+        let _ = s.send_to(&req, addr);
+        let until = deadline(i as usize);
+        while Instant::now() < until {
+            if let Ok((k, _)) = s.recv_from(&mut buf) {
+                if k >= 20 && buf[0] == 0x01 && buf[1] == 0x01 && buf[8..12] == [0x68, 0x79, 0x32, 0x74] {
+                    let j = buf[19] as usize;
+                    if j < sent.len() && rtt[j].is_none() {
+                        rtt[j] = Some(sent[j].elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            }
+        }
+    }
+    let got: Vec<f64> = rtt.iter().flatten().copied().collect();
+    let loss = 100.0 * (n as usize - got.len()) as f64 / n as f64;
+    if got.is_empty() {
+        return Some((100.0, 0.0, 0.0));
+    }
+    let avg = got.iter().sum::<f64>() / got.len() as f64;
+    let jitter = got.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / (got.len().max(2) - 1) as f64;
+    Some((loss, avg, jitter))
+}
+
 fn stun_ok(host: &str) -> bool {
     use std::net::ToSocketAddrs;
     let Some(addr) = host.to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())) else { return false };

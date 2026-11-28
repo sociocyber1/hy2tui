@@ -1122,7 +1122,7 @@ fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
 }
 
 fn draw_health(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 86, 19);
+    let r = centered(f.area(), 96, 20);
     f.render_widget(Clear, r);
     let s = &app.store.settings;
     let sess = app.session.as_ref();
@@ -1148,6 +1148,15 @@ fn draw_health(f: &mut Frame, app: &App) {
         Some((true, false)) => check(Some(false), "UDP (calls, Discord, games)", "server passes only DNS — fix on the server".into()),
         Some((false, false)) => check(Some(false), "UDP (calls, Discord, games)", "blocked by the server — enable UDP there".into()),
         None => check(None, "UDP (calls, Discord, games)", if s.tun { "checking…".into() } else { "TUN mode only".into() }),
+    });
+    l.push(match (app.voice_testing, app.voice) {
+        (true, _) => check(None, "voice quality", "testing… (2 s)".into()),
+        (_, Some((loss, rtt, jit))) => {
+            let ok = loss < 3.0 && jit < 30.0;
+            let verdict = if loss < 3.0 && jit < 30.0 { "good for calls" } else if loss < 10.0 { "calls stutter" } else { "too much loss for calls" };
+            check(Some(ok), "voice quality", format!("loss {loss:.0}% · {rtt:.0} ms · jitter {jit:.0} ms — {verdict}   [v] again"))
+        }
+        _ => check(None, "voice quality", "[v] test".into()),
     });
     let quic = sess.is_some_and(|x| x.quic_blocked.is_some());
     l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "web HTTP/3 → TCP; calls keep UDP   [q] off".into() } else if s.block_quic { "not active".into() } else { "off   [q] on".into() }));
