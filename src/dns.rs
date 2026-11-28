@@ -211,11 +211,35 @@ pub fn empty_reply(q: &[u8]) -> Option<Vec<u8>> {
     Some(r)
 }
 
-/// Does UDP get through the tunnel? (Voice calls, Discord, games need it.)
-/// Plain DNS over UDP only — no TCP fallback.
-pub fn udp_works() -> bool {
+/// Does UDP get through the tunnel like a voice call needs it? A STUN
+/// binding request (what Discord/WebRTC do first) to public STUN servers on
+/// non-DNS ports. Returns (DNS over UDP works, STUN works).
+pub fn udp_works() -> (bool, bool) {
     let up: Vec<SocketAddr> = ["1.1.1.1:53", "8.8.8.8:53"].iter().map(|a| a.parse().unwrap()).collect();
-    (0..2).any(|i| ask_udp(&build_query("discord.com", 0x5150 + i), &up).is_some())
+    let dns = (0..2).any(|i| ask_udp(&build_query("discord.com", 0x5150 + i), &up).is_some());
+    let stun = ["stun.l.google.com:19302", "stun.cloudflare.com:3478", "stun1.l.google.com:19302"].iter().any(|h| stun_ok(h));
+    (dns, stun)
+}
+
+fn stun_ok(host: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some(addr) = host.to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())) else { return false };
+    let Ok(s) = UdpSocket::bind("0.0.0.0:0") else { return false };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    let mut req = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
+    req.extend((0..12).map(|i| (i * 37 + 11) as u8));
+    for _ in 0..2 {
+        if s.send_to(&req, addr).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 512];
+        if let Ok((n, _)) = s.recv_from(&mut b) {
+            if n >= 20 && b[0] == 0x01 && b[1] == 0x01 && b[8..20] == req[8..20] {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Does IPv6 work through the tunnel? Asks public resolvers over TCP:
@@ -532,6 +556,21 @@ fn report(tx: &Sender<DnsEvent>, q: &[u8], ans: Option<&[u8]>, t0: Instant, tcp:
 
 /// Resolve through the tunnel, or directly for notToVPN names (and route
 /// the answer's IPs outside the tunnel before the app sees them).
+/// Web sites resolved through the tunnel: their HTTP/3 goes over TCP.
+/// Calls/voice services and direct (notToVPN) sites are left alone.
+fn quic_mark(q: &[u8], a: &[u8], direct: bool) {
+    if direct || !crate::net::quic_active() {
+        return;
+    }
+    if let Some((name, _)) = parse_query(q) {
+        if !crate::net::is_realtime(&name) {
+            if let Some((_, ips, _)) = parse_answer(a) {
+                crate::net::quic_deny(&ips);
+            }
+        }
+    }
+}
+
 /// The query, answered "no such name" (NXDOMAIN).
 pub fn nx_reply(q: &[u8]) -> Option<Vec<u8>> {
     let mut r = empty_reply(q)?;
@@ -558,11 +597,7 @@ fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, 
     }
     let direct = bypass.is_some_and(|b| parse_query(q).is_some_and(|(n, _)| b.matches(&n) && !b.direct_dns.is_empty()));
     if let Some(hit) = cache_get(q, direct) {
-        if parse_query(q).is_some_and(|(n, _)| crate::net::is_realtime(&n)) {
-            if let Some((_, ips, _)) = parse_answer(&hit) {
-                crate::net::quic_exempt(&ips);
-            }
-        }
+        quic_mark(q, &hit, direct);
         if let Some(b) = bypass.filter(|_| direct) {
             if let Some((_, ips, _)) = parse_answer(&hit) {
                 b.add_ips(&ips); // already routed; re-adds only if rules were reset
@@ -577,18 +612,13 @@ fn resolve(q: &[u8], ups: &[SocketAddr], bypass: Option<&crate::split::Bypass>, 
         }
         a
     };
-    // calls (Discord voice, Go Live…): keep UDP 443 open to their servers
-    if let Some((name, _)) = parse_query(q) {
-        if crate::net::is_realtime(&name) {
-            let a = cache_get(q, direct).or_else(|| ask(ups));
-            if let Some((_, ips, _)) = a.as_deref().and_then(parse_answer) {
-                crate::net::quic_exempt(&ips);
-            }
-            if !direct {
-                return (a, false);
-            }
+    let ask = |servers: &[SocketAddr]| {
+        let a = ask(servers);
+        if let Some(a) = &a {
+            quic_mark(q, a, direct);
         }
-    }
+        a
+    };
     if let Some(b) = bypass {
         if let Some((name, _)) = parse_query(q) {
             if b.matches(&name) && !b.direct_dns.is_empty() {

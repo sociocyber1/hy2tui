@@ -161,7 +161,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let mut s: Vec<Span> = vec![];
     match app.screen {
         Screen::Profiles => {
-            for (k, l) in [("⏎", "connect"), ("v", "paste link"), ("R", "new key"), ("m", "mode"), ("n", "notToVPN"), ("D", "DNS"),
+            for (k, l) in [("⏎", "connect"), ("v", "paste link"), ("R", "new key"), ("m", "mode"), ("+", "site → direct"), ("n", "white list"), ("D", "DNS"),
                            ("L", "health"), ("u", "usage"), ("b", "bandwidth"), ("r", "rename"), ("d", "delete"), ("Tab", "dashboard"), ("q", "quit")] {
                 s.extend(key(k, l));
             }
@@ -932,7 +932,7 @@ fn draw_popup(f: &mut Frame, app: &App) {
         }
         Popup::Health => draw_health(f, app),
         Popup::Direct { sel, adding } => draw_direct(f, app, *sel, adding.as_deref()),
-        Popup::Usage => draw_usage(f, app),
+        Popup::Usage { view, since } => draw_usage(f, app, *view, *since),
         Popup::Speed => draw_speed(f, app),
         Popup::Help => {
             let r = centered(f.area(), 76, 34);
@@ -947,7 +947,7 @@ fn draw_popup(f: &mut Frame, app: &App) {
                 h("Ctrl+Shift+V", "paste anywhere — links are added instantly"),
                 h("a", "add by typing / pasting into a box"),
                 h("m", "mode: TUN+proxy / proxy only / TUN only"),
-                h("n / N", "notToVPN white list: add, delete / turn on-off"),
+                h("n / + / N", "white list (notToVPN) / add a site now / on-off"),
                 h("D", "DNS servers: add, delete, priority, reset"),
                 h("b", "bandwidth up/down Mbit/s (Brutal = faster)"),
                 h("R", "fresh key for this computer from the server"),
@@ -1072,7 +1072,7 @@ mod render_tests {
         app.usage.add(1_200_000_000, 90_000_000);
         app.popup = Popup::Health;
         println!("{}\n", dump(&app, 120, 30));
-        app.popup = Popup::Usage;
+        app.popup = Popup::Usage { view: 1, since: 0 }; app.frame = 50;
         println!("{}\n", dump(&app, 120, 30));
         app.popup = Popup::Speed;
         println!("{}\n", dump(&app, 120, 30));
@@ -1143,13 +1143,14 @@ fn draw_health(f: &mut Frame, app: &App) {
         Some(false) => check(Some(true), "IPv6", "hidden (server has none) — no leaks".into()),
         None => check(None, "IPv6", "—".into()),
     });
-    l.push(check(app.udp_ok, "UDP (calls, Discord, games)", match app.udp_ok {
-        Some(true) => "goes through the server".into(),
-        Some(false) => "blocked by the server — enable UDP there".into(),
-        None => "checking…".into(),
-    }));
+    l.push(match app.udp_ok {
+        Some((_, true)) => check(Some(true), "UDP (calls, Discord, games)", "works through the server".into()),
+        Some((true, false)) => check(Some(false), "UDP (calls, Discord, games)", "server passes only DNS — fix on the server".into()),
+        Some((false, false)) => check(Some(false), "UDP (calls, Discord, games)", "blocked by the server — enable UDP there".into()),
+        None => check(None, "UDP (calls, Discord, games)", if s.tun { "checking…".into() } else { "TUN mode only".into() }),
+    });
     let quic = sess.is_some_and(|x| x.quic_blocked.is_some());
-    l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "web HTTP/3 → TCP; Discord & calls keep UDP".into() } else if s.block_quic { "not active".into() } else { "off in config".into() }));
+    l.push(check(Some(quic || !s.block_quic), "QUIC → TCP (Cloudflare fix)", if quic { "web HTTP/3 → TCP; calls keep UDP   [q] off".into() } else if s.block_quic { "not active".into() } else { "off   [q] on".into() }));
     let bp = sess.and_then(|x| x.bypass.as_ref()).map(|b| b.patterns().len());
     l.push(check(if s.not_to_vpn { Some(bp.is_some()) } else { None }, "notToVPN", match bp {
         Some(n) => format!("{n} domains direct, DNS of your router"),
@@ -1170,48 +1171,104 @@ fn draw_health(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(l).block(panel("health check").border_style(Style::new().fg(ACCENT))), r);
 }
 
-fn draw_usage(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 70, 22);
+fn draw_usage(f: &mut Frame, app: &App, view: u8, since: u64) {
+    use ratatui::widgets::{Bar, BarChart, BarGroup};
+    let r = centered(f.area(), 96, 24);
     f.render_widget(Clear, r);
-    let days = app.usage.last(14);
-    let max = days.iter().map(|(_, a, b)| a + b).max().unwrap_or(0).max(1) as f64;
-    let w = 36usize;
-    let mut l = vec![Line::raw("")];
-    for (d, a, b) in &days {
-        let n = (((a + b) as f64 / max) * w as f64).round() as usize;
-        let nd = if a + b > 0 { (n as f64 * *a as f64 / (a + b) as f64).round() as usize } else { 0 };
-        l.push(Line::from(vec![
-            Span::styled(format!("  {} ", &d[5..]), Style::new().fg(DIM)),
-            Span::styled("█".repeat(nd), Style::new().fg(DOWN)),
-            Span::styled("█".repeat(n.saturating_sub(nd)), Style::new().fg(UP)),
-            Span::styled(format!("{} {}", " ".repeat(w.saturating_sub(n) + 1), fmt_bytes((a + b) as f64)), Style::new().fg(TEXT)),
-        ]));
+    let (title, data): (&str, Vec<(String, u64, u64)>) = match view {
+        0 => ("last 24 hours", app.usage.last_hours()),
+        1 => ("last 30 days", app.usage.last(30).into_iter().map(|(d, a, b)| (d[8..].to_string(), a, b)).collect()),
+        _ => ("last 12 months", app.usage.last_months().into_iter().map(|(m, a, b)| (month_name(&m), a, b)).collect()),
+    };
+    // bars grow in when the view opens
+    let t = ((app.frame.wrapping_sub(since)) as f64 / 7.0).min(1.0);
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let block = panel(&format!("traffic · {title}")).border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let [tabs, chart, foot] = Layout::vertical([Constraint::Length(2), Constraint::Min(8), Constraint::Length(3)]).areas(inner);
+    let tab = |k: &str, name: &str, on: bool| {
+        vec![
+            Span::styled(format!(" {k} "), if on { Style::new().fg(Color::Black).bg(ACCENT).bold() } else { Style::new().fg(Color::Black).bg(DIM) }),
+            Span::styled(format!(" {name}   "), Style::new().fg(if on { TEXT } else { DIM })),
+        ]
+    };
+    let mut tl = vec![Span::raw(" ")];
+    tl.extend(tab("h", "hours", view == 0));
+    tl.extend(tab("d", "days", view == 1));
+    tl.extend(tab("m", "months", view == 2));
+    tl.push(Span::styled("  ▮ download  ", Style::new().fg(DOWN)));
+    tl.push(Span::styled("▮ upload", Style::new().fg(UP)));
+    tl.push(Span::styled("     ← → switch · other key closes", Style::new().fg(DIM)));
+    f.render_widget(Paragraph::new(Line::from(tl)), tabs);
+
+    let n = data.len().max(1) as u16;
+    let bw = ((chart.width.saturating_sub(n)) / (n * 2)).clamp(1, 4);
+    let max = data.iter().map(|(_, a, b)| (*a).max(*b)).max().unwrap_or(0).max(1);
+    let groups: Vec<BarGroup> = data
+        .iter()
+        .map(|(lbl, a, b)| {
+            let v = |x: u64| ((x as f64 / max as f64) * 1000.0 * ease) as u64;
+            BarGroup::default().label(Line::from(lbl.clone()).centered()).bars(&[
+                Bar::default().value(v(*a)).text_value(String::new()).style(Style::new().fg(DOWN)),
+                Bar::default().value(v(*b)).text_value(String::new()).style(Style::new().fg(UP)),
+            ])
+        })
+        .collect();
+    let mut bc = BarChart::default().bar_width(bw).bar_gap(0).group_gap(1).max(1000);
+    for g in groups {
+        bc = bc.data(g);
     }
+    f.render_widget(bc, chart);
+
     let (td, tu) = app.usage.today();
     let month = crate::extras::today()[..7].to_string();
     let (md, mu) = app.usage.sum(&month);
-    l.push(Line::raw(""));
-    l.push(Line::from(vec![
-        Span::styled("  today ", Style::new().fg(DIM)),
-        Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(td as f64), fmt_bytes(tu as f64)), Style::new().fg(TEXT).bold()),
-        Span::styled("    this month ", Style::new().fg(DIM)),
-        Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(md as f64), fmt_bytes(mu as f64)), Style::new().fg(TEXT).bold()),
-    ]));
-    f.render_widget(Paragraph::new(l).block(panel("traffic · last 14 days  (green ▼ download, pink ▲ upload)").border_style(Style::new().fg(ACCENT))), r);
+    let (pd, pu) = data.iter().fold((0, 0), |s, (_, a, b)| (s.0 + a, s.1 + b));
+    let peak = data.iter().max_by_key(|(_, a, b)| a + b).filter(|(_, a, b)| a + b > 0).map(|(l, a, b)| format!("busiest {l}: {}", fmt_bytes((a + b) as f64))).unwrap_or_default();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("  shown ", Style::new().fg(DIM)),
+            Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(pd as f64), fmt_bytes(pu as f64)), Style::new().fg(TEXT).bold()),
+            Span::styled(format!("    {peak}"), Style::new().fg(DIM)),
+        ]),
+        Line::from(vec![
+            Span::styled("  today ", Style::new().fg(DIM)),
+            Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(td as f64), fmt_bytes(tu as f64)), Style::new().fg(TEXT)),
+            Span::styled("    this month ", Style::new().fg(DIM)),
+            Span::styled(format!("▼ {}  ▲ {}", fmt_bytes(md as f64), fmt_bytes(mu as f64)), Style::new().fg(TEXT)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(lines), foot);
+}
+
+fn month_name(ym: &str) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    ym.get(5..7).and_then(|m| m.parse::<usize>().ok()).and_then(|m| M.get(m - 1)).map(|s| s.to_string()).unwrap_or_default()
 }
 
 fn draw_speed(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 60, 11);
+    let r = centered(f.area(), 64, 12);
     f.render_widget(Clear, r);
     let mut l = vec![Line::raw("")];
     if app.speed_running {
-        let w = 40usize;
-        let pos = (app.frame as usize) % (w * 2);
-        let p = if pos < w { pos } else { w * 2 - pos };
-        let bar: String = (0..w).map(|i| if (i as i64 - p as i64).abs() < 3 { '█' } else { '·' }).collect();
-        l.push(Line::styled("   measuring download through the VPN…", Style::new().fg(TEXT)));
+        use std::sync::atomic::Ordering::Relaxed;
+        let p = &app.speed_progress;
+        let (bytes, ms) = (p.bytes.load(Relaxed), p.ms.load(Relaxed));
+        let mbit = if ms > 150 { bytes as f64 * 8.0 / ms as f64 / 1000.0 } else { 0.0 };
+        let src = p.source.lock().map(|s| s.clone()).unwrap_or_default();
+        let spin = ["◐", "◓", "◑", "◒"][(app.frame / 2 % 4) as usize];
+        l.push(Line::from(vec![
+            Span::styled(format!("   {spin} "), Style::new().fg(ACCENT).bold()),
+            Span::styled(if ms == 0 { format!("connecting to {src}…") } else { format!("downloading from {src} · {:.1}s", ms as f64 / 1000.0) }, Style::new().fg(TEXT)),
+        ]));
         l.push(Line::raw(""));
-        l.push(Line::styled(format!("   {bar}"), Style::new().fg(ACCENT)));
+        l.push(speed_gauge(mbit, app.frame));
+        l.push(Line::from(vec![
+            Span::styled("   ", Style::new()),
+            Span::styled(format!("{mbit:.1} Mbit/s"), Style::new().fg(DOWN).bold()),
+            Span::styled(format!("   {}", fmt_bytes(bytes as f64)), Style::new().fg(DIM)),
+        ]));
     } else {
         match &app.speed {
             Some(Ok(m)) => {
@@ -1221,6 +1278,7 @@ fn draw_speed(f: &mut Frame, app: &App) {
                     16..=60 => ("good — HD video flies", DOWN),
                     _ => ("excellent", DOWN),
                 };
+                l.push(speed_gauge(*m, u64::MAX));
                 l.push(Line::from(vec![
                     Span::styled("   ▼ ", Style::new().fg(DOWN).bold()),
                     Span::styled(format!("{m:.1} Mbit/s"), Style::new().fg(c).bold()),
@@ -1280,14 +1338,39 @@ fn draw_direct(f: &mut Frame, app: &App, sel: usize, adding: Option<&str>) {
             Span::styled(buf.to_string(), Style::new().fg(TEXT)),
             Span::styled("█", Style::new().fg(ACCENT)),
         ]));
-        l.push(Line::styled("  example.com, gosuslugi.ru, kz … (several: spaces or commas) — Enter", Style::new().fg(DIM)));
+        l.push(Line::styled("  example.com, https://site.ru/page, kz … several: spaces/commas · paste works · Enter", Style::new().fg(DIM)));
     } else {
         let mut keys = vec![];
         for (k, d) in [("a", "add"), ("d", "delete"), ("N", "on / off"), ("Esc", "close")] {
             keys.extend(key(k, d));
         }
         l.push(Line::from(keys));
-        l.push(Line::styled("  tip: on Connections / DNS, b sends the site in the top row here", Style::new().fg(DIM)));
+        l.push(Line::styled("  tips: + anywhere = add a site at once · b on Connections/DNS = that site", Style::new().fg(DIM)));
     }
     f.render_widget(Paragraph::new(l).block(panel("notToVPN — white list").border_style(Style::new().fg(ACCENT))), r);
+}
+
+/// A speedometer bar on a log scale (1 … 1000 Mbit/s); `frame` makes the
+/// tip shimmer while measuring (u64::MAX = still).
+fn speed_gauge(mbit: f64, frame: u64) -> Line<'static> {
+    let w = 48usize;
+    let frac = ((mbit.max(0.5)).log10() / 3.0).clamp(0.0, 1.0);
+    let fill = (frac * w as f64).round() as usize;
+    let mut spans = vec![Span::raw("   ")];
+    for i in 0..w {
+        let c = if i < fill {
+            let t = i as f64 / w as f64;
+            if t < 0.33 { ERR } else if t < 0.6 { WARN } else { DOWN }
+        } else {
+            BORDER
+        };
+        let ch = if i < fill {
+            if frame != u64::MAX && i + 1 == fill && frame % 4 < 2 { "▓" } else { "█" }
+        } else {
+            "░"
+        };
+        spans.push(Span::styled(ch, Style::new().fg(c)));
+    }
+    spans.push(Span::styled("  1 · 10 · 100 · 1000", Style::new().fg(DIM)));
+    Line::from(spans)
 }

@@ -51,8 +51,8 @@ pub enum Popup {
     Direct { sel: usize, adding: Option<String> },
     /// health check: is everything protected?
     Health,
-    /// traffic per day
-    Usage,
+    /// traffic: view 0 = hours, 1 = days, 2 = months; opened at frame
+    Usage { view: u8, since: u64 },
     /// speed test (running or result)
     Speed,
 }
@@ -130,7 +130,7 @@ pub struct Stats {
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp(bool) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)) }
 
 pub struct App {
     pub paths: Paths,
@@ -172,11 +172,12 @@ pub struct App {
     /// watchdog: when the last automatic repair ran, and how many in a row
     last_repair: Option<Instant>,
     /// UDP through the tunnel works? (checked once per connection)
-    pub udp_ok: Option<bool>,
+    pub udp_ok: Option<(bool, bool)>,
     udp_checked: bool,
     /// speed test: running?, last result (Mbit/s)
     pub speed_running: bool,
     pub speed: Option<Result<f64, String>>,
+    pub speed_progress: Arc<crate::extras::SpeedProgress>,
     /// traffic per day (kept on disk) and the counters already counted
     pub usage: crate::extras::Usage,
     usage_mark: (u64, u64),
@@ -224,7 +225,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, udp_ok: None, udp_checked: false, speed_running: false, speed: None, usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -492,15 +493,33 @@ impl App {
         if self.speed_running {
             return;
         }
-        if self.status != Status::Connected {
-            self.speed = Some(Err("connect first".into()));
+        if self.session.is_none() {
+            self.speed = Some(Err("connect first (Enter on a profile)".into()));
             return;
         }
         self.speed_running = true;
         self.speed = None;
         let via = if self.store.settings.tun { None } else { self.session.as_ref().and_then(|s| s.mixed.as_ref()).map(|m| m.listen) };
         let tx = self.probe_tx.clone();
-        std::thread::spawn(move || { let _ = tx.send(Probe::Speed(crate::extras::speed_test(via))); });
+        let p = Arc::new(crate::extras::SpeedProgress::default());
+        self.speed_progress = p.clone();
+        std::thread::spawn(move || { let _ = tx.send(Probe::Speed(crate::extras::speed_test(via, p))); });
+    }
+
+    /// [q] in the health check: web HTTP/3 → TCP on/off, live.
+    fn toggle_quic(&mut self) {
+        let st = &mut self.store.settings;
+        st.block_quic = !st.block_quic;
+        let on = st.block_quic;
+        let tun = st.tun_name.clone();
+        self.save();
+        if let Some(sess) = self.session.as_mut().filter(|_| self.store.settings.tun) {
+            sess.quic_blocked = (on && net::quic_block(&tun, true)).then(|| tun.clone());
+            if !on {
+                net::quic_block(&tun, false);
+            }
+        }
+        self.toast(if on { "Web HTTP/3 → TCP on" } else { "Web HTTP/3 → TCP off (all UDP passes)" }, false);
     }
 
     /// [b] on Connections/DNS: the site in the top row goes direct (notToVPN).
@@ -788,13 +807,18 @@ impl App {
                     self.dns_times.extend(v);
                 }
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
-                Probe::Udp(ok) => {
-                    self.udp_ok = Some(ok);
-                    if ok {
-                        self.log(Level::Info, "UDP works through the server (voice calls, Discord, games)");
-                    } else {
-                        self.log(Level::Warn, "UDP does NOT get through the server: voice calls, Discord voice/streams and games won't work — UDP must be enabled for this key on the server");
-                        self.toast("Server doesn't pass UDP: Discord voice/calls won't work (server setting)", true);
+                Probe::Udp((dns, stun)) => {
+                    self.udp_ok = Some((dns, stun));
+                    match (dns, stun) {
+                        (_, true) => self.log(Level::Info, "UDP works through the server (voice calls, Discord, games)"),
+                        (true, false) => {
+                            self.log(Level::Warn, "the server passes UDP only for DNS: voice calls / Discord RTC can't connect — allow all UDP for this key on the server (3x-ui routing/outbound)");
+                            self.toast("Server passes UDP only for DNS — Discord voice can't connect (server setting)", true);
+                        }
+                        (false, false) => {
+                            self.log(Level::Warn, "UDP does NOT get through the server: voice calls, Discord voice/streams and games won't work — enable UDP for this key on the server");
+                            self.toast("Server doesn't pass UDP: Discord voice/calls won't work (server setting)", true);
+                        }
                     }
                 }
                 Probe::Speed(r) => {
@@ -1025,12 +1049,19 @@ impl App {
     pub fn on_paste(&mut self, text: String) {
         match &mut self.popup {
             Popup::Input { buf, .. } => buf.push_str(text.trim()),
+            Popup::Direct { adding: Some(buf), .. } | Popup::Dns { adding: Some(buf), .. } => {
+                if !buf.is_empty() && !buf.ends_with(' ') {
+                    buf.push(' ');
+                }
+                buf.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
             _ => self.add_text(&text),
         }
     }
 
     pub fn on_key(&mut self, k: KeyEvent) {
-        if k.kind != KeyEventKind::Press {
+        // Repeat too: holding Backspace or an arrow keeps working
+        if k.kind == KeyEventKind::Release {
             return;
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('q')) {
@@ -1039,7 +1070,28 @@ impl App {
         }
         // popups first
         match std::mem::replace(&mut self.popup, Popup::None) {
-            Popup::Help | Popup::Health | Popup::Usage => return,
+            Popup::Health => {
+                if k.code == KeyCode::Char('q') {
+                    self.toggle_quic();
+                    self.popup = Popup::Health;
+                }
+                return;
+            }
+            Popup::Usage { view, .. } => {
+                let v = match k.code {
+                    KeyCode::Char('h') => Some(0),
+                    KeyCode::Char('d') => Some(1),
+                    KeyCode::Char('m') => Some(2),
+                    KeyCode::Right | KeyCode::Tab | KeyCode::Char('l') => Some((view + 1) % 3),
+                    KeyCode::Left | KeyCode::BackTab => Some((view + 2) % 3),
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    self.popup = Popup::Usage { view: v, since: self.frame };
+                }
+                return;
+            }
+            Popup::Help => return,
             Popup::Direct { sel, adding } => {
                 self.key_direct(k, sel, adding);
                 return;
@@ -1072,16 +1124,10 @@ impl App {
                 match k.code {
                     KeyCode::Esc => {}
                     KeyCode::Enter => self.submit_input(kind, buf),
-                    KeyCode::Backspace => { buf.pop(); self.popup = Popup::Input { kind, title, hint, buf }; }
-                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        self.popup = Popup::Input { kind, title, hint, buf: String::new() };
-                    }
-                    KeyCode::Char('v') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        if let Some(c) = net::read_clipboard() { buf.push_str(c.trim()); }
+                    _ => {
+                        edit(&mut buf, &k);
                         self.popup = Popup::Input { kind, title, hint, buf };
                     }
-                    KeyCode::Char(c) => { buf.push(c); self.popup = Popup::Input { kind, title, hint, buf }; }
-                    _ => self.popup = Popup::Input { kind, title, hint, buf },
                 }
                 return;
             }
@@ -1116,7 +1162,7 @@ impl App {
             KeyCode::Char('x') => self.disconnect(),
             KeyCode::Char('R') => self.renew_key(),
             KeyCode::Char('L') => self.popup = Popup::Health,
-            KeyCode::Char('u') => self.popup = Popup::Usage,
+            KeyCode::Char('u') => self.popup = Popup::Usage { view: 0, since: self.frame },
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
             KeyCode::Char('v') | KeyCode::Char('p') => match net::read_clipboard() {
                 Some(t) => self.add_text(&t),
@@ -1154,7 +1200,8 @@ impl App {
                 self.save();
                 self.toast(msg, false);
             }
-            KeyCode::Char('n') => self.popup = Popup::Direct { sel: 0, adding: None },
+            KeyCode::Char('n') => self.open_white_list(false),
+            KeyCode::Char('+') => self.open_white_list(true),
             KeyCode::Char('a') => {
                 self.popup = Popup::Input {
                     kind: InputKind::AddUri,
@@ -1200,8 +1247,10 @@ impl App {
             KeyCode::Char('x') | KeyCode::Char('d') => self.disconnect(),
             KeyCode::Char('R') => self.renew_key(),
             KeyCode::Char('s') => self.start_speed_test(),
+            KeyCode::Char('n') => self.open_white_list(false),
+            KeyCode::Char('+') => self.open_white_list(true),
             KeyCode::Char('L') => self.popup = Popup::Health,
-            KeyCode::Char('u') => self.popup = Popup::Usage,
+            KeyCode::Char('u') => self.popup = Popup::Usage { view: 0, since: self.frame },
             KeyCode::Char('b') if matches!(self.tab, Tab::Connections | Tab::Dns) => self.bypass_top(),
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
             KeyCode::Char('r') => if let Some(i) = self.store.last_used { self.connect(i) },
@@ -1240,6 +1289,13 @@ impl App {
         }
     }
 
+    /// [n] the white list; [+] straight to typing a site. An empty list
+    /// opens ready to type.
+    fn open_white_list(&mut self, add: bool) {
+        let empty = self.store.settings.not_to_vpn_domains.is_empty();
+        self.popup = Popup::Direct { sel: 0, adding: (add || empty).then(String::new) };
+    }
+
     /// notToVPN white list manager.
     fn key_direct(&mut self, k: KeyEvent, mut sel: usize, adding: Option<String>) {
         let live = |app: &App| app.session.as_ref().and_then(|s| s.bypass.clone());
@@ -1267,17 +1323,8 @@ impl App {
                         self.toast(format!("{} — {how}", added.join(", ")), false);
                     }
                 }
-                KeyCode::Backspace => {
-                    buf.pop();
-                    self.popup = Popup::Direct { sel, adding: Some(buf) };
-                    return;
-                }
-                KeyCode::Char(c) => {
-                    buf.push(c);
-                    self.popup = Popup::Direct { sel, adding: Some(buf) };
-                    return;
-                }
                 _ => {
+                    edit(&mut buf, &k);
                     self.popup = Popup::Direct { sel, adding: Some(buf) };
                     return;
                 }
@@ -1361,17 +1408,8 @@ impl App {
                         self.apply_dns();
                     }
                 }
-                KeyCode::Backspace => {
-                    buf.pop();
-                    self.popup = Popup::Dns { sel, adding: Some(buf), reset_armed: false };
-                    return;
-                }
-                KeyCode::Char(c) => {
-                    buf.push(c);
-                    self.popup = Popup::Dns { sel, adding: Some(buf), reset_armed: false };
-                    return;
-                }
                 _ => {
+                    edit(&mut buf, &k);
                     self.popup = Popup::Dns { sel, adding: Some(buf), reset_armed: false };
                     return;
                 }
@@ -1575,5 +1613,32 @@ fn sess_udp_check(tx: &Sender<Probe>, done: &mut bool) -> bool {
         std::thread::sleep(Duration::from_millis(1200));
         let _ = tx.send(Probe::Udp(crate::dns::udp_works()));
     });
+    true
+}
+
+/// Text field editing that works in every terminal: Backspace (also sent as
+/// Ctrl+H or DEL by some terminals), Delete, Ctrl+W (word), Ctrl+U (all),
+/// Ctrl+V (clipboard), typing. Returns true when the key was used.
+pub fn edit(buf: &mut String, k: &KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Backspace | KeyCode::Delete => { buf.pop(); }
+        KeyCode::Char('h') if ctrl => { buf.pop(); }
+        KeyCode::Char('\u{7f}') | KeyCode::Char('\u{8}') => { buf.pop(); }
+        KeyCode::Char('w') if ctrl => {
+            let t = buf.trim_end().len();
+            buf.truncate(t);
+            let cut = buf.rfind([' ', ',', '/', '.']).map(|i| i + 1).unwrap_or(0);
+            buf.truncate(cut);
+        }
+        KeyCode::Char('u') if ctrl => buf.clear(),
+        KeyCode::Char('v') if ctrl => {
+            if let Some(c) = net::read_clipboard() {
+                buf.push_str(c.trim());
+            }
+        }
+        KeyCode::Char(c) if !ctrl => buf.push(c),
+        _ => return false,
+    }
     true
 }

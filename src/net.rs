@@ -217,22 +217,27 @@ pub fn default_route() -> Option<String> {
     best.map(|(_, s)| s)
 }
 
-/// Reject QUIC (UDP 443) into the tunnel. Browsers then fall back to TCP
-/// at once: faster through Hysteria, and Cloudflare checks stop hanging.
+/// QUIC (HTTP/3, UDP 443) → TCP, for web sites only.
+///
+/// Through Hysteria, web pages are faster over TCP, and Cloudflare checks
+/// stop hanging. But calls need UDP: Discord voice/Go Live, Telegram,
+/// WhatsApp, Meet… So nothing is blocked wholesale: only addresses that our
+/// DNS handed out for ordinary web sites get UDP 443 rejected (chain
+/// HY2TUI_QUIC). Voice servers come from the apps' own signalling, not from
+/// DNS, so they are never touched; known call services are skipped as well.
+const QCHAIN: &str = "HY2TUI_QUIC";
+
 fn ipt(tool: &str, args: &[&str]) -> bool {
     std::process::Command::new(tool).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// While QUIC is blocked: apps that need UDP 443 for calls (Discord voice,
-/// Go Live, Telegram/WhatsApp calls, Google Meet…) keep it. Their servers'
-/// addresses come from our DNS and are let through here.
-static UDP443_OK: std::sync::Mutex<Option<(String, std::collections::HashSet<std::net::IpAddr>)>> = std::sync::Mutex::new(None);
+static QUIC: std::sync::Mutex<Option<std::collections::HashSet<std::net::IpAddr>>> = std::sync::Mutex::new(None);
 
 /// Real-time apps whose UDP must never be blocked.
 pub const REALTIME: &[&str] = &[
     "discord.media", "discord.gg", "discord.com", "discordapp.com", "discordapp.net", "discord.co",
     "telegram.org", "t.me", "whatsapp.net", "whatsapp.com", "meet.google.com", "turn.l.google.com",
-    "zoom.us", "teams.microsoft.com", "skype.com", "steamserver.net", "valve.net",
+    "zoom.us", "teams.microsoft.com", "skype.com", "steamserver.net", "valve.net", "stun.l.google.com",
 ];
 
 pub fn is_realtime(name: &str) -> bool {
@@ -240,50 +245,54 @@ pub fn is_realtime(name: &str) -> bool {
     REALTIME.iter().any(|d| n == *d || n.ends_with(&format!(".{d}")))
 }
 
-/// Let UDP 443 to these addresses through the QUIC block.
-pub fn quic_exempt(ips: &[std::net::IpAddr]) {
-    let mut g = UDP443_OK.lock().unwrap();
-    let Some((tun, set)) = g.as_mut() else { return };
+/// A web site's addresses: its HTTP/3 goes over TCP from now on.
+pub fn quic_deny(ips: &[std::net::IpAddr]) {
+    let mut g = QUIC.lock().unwrap();
+    let Some(set) = g.as_mut() else { return };
+    if set.len() > 3000 {
+        // keep the chain short: start over
+        for tool in ["iptables", "ip6tables"] {
+            ipt(tool, &["-w", "-F", QCHAIN]);
+        }
+        set.clear();
+    }
     for ip in ips {
-        if set.insert(*ip) {
+        if !ip.is_unspecified() && set.insert(*ip) {
             let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
-            ipt(tool, &["-w", "-I", "OUTPUT", "1", "-o", tun, "-d", &ip.to_string(), "-p", "udp", "--dport", "443", "-j", "ACCEPT"]);
+            ipt(tool, &["-w", "-A", QCHAIN, "-d", &ip.to_string(), "-j", "REJECT"]);
         }
     }
 }
 
+/// Turn the QUIC → TCP switch on (for TUN `tun`) or off. Also removes the
+/// old "all UDP 443" rule of earlier versions.
 pub fn quic_block(tun: &str, on: bool) -> bool {
-    let run = ipt;
-    // forget / remove the exemptions of the last session
-    if let Some((t, set)) = UDP443_OK.lock().unwrap().take() {
-        for ip in set {
-            let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
-            while ipt(tool, &["-w", "-D", "OUTPUT", "-o", &t, "-d", &ip.to_string(), "-p", "udp", "--dport", "443", "-j", "ACCEPT"]) {}
-        }
-    }
-    if on {
-        *UDP443_OK.lock().unwrap() = Some((tun.to_string(), Default::default()));
-    }
     let mut ok = false;
     for tool in ["iptables", "ip6tables"] {
-        let rule = ["OUTPUT", "-o", tun, "-p", "udp", "--dport", "443", "-j", "REJECT"];
-        let mut check = vec!["-w", "-C"];
-        check.extend_from_slice(&rule);
+        let jump = ["OUTPUT", "-o", tun, "-p", "udp", "--dport", "443", "-j", QCHAIN];
+        let old = ["OUTPUT", "-o", tun, "-p", "udp", "--dport", "443", "-j", "REJECT"];
+        let with = |op: &str, rule: &[&str]| {
+            let mut v = vec!["-w", op];
+            v.extend_from_slice(rule);
+            ipt(tool, &v)
+        };
+        while with("-D", &old) {}
+        while with("-D", &jump) {}
+        ipt(tool, &["-w", "-F", QCHAIN]);
         if on {
-            if !run(tool, &check) {
-                let mut add = vec!["-w", "-I"];
-                add.extend_from_slice(&rule);
-                ok |= run(tool, &add);
-            } else {
-                ok = true;
-            }
+            ipt(tool, &["-w", "-N", QCHAIN]);
+            ok |= with("-I", &jump);
         } else {
-            let mut del = vec!["-w", "-D"];
-            del.extend_from_slice(&rule);
-            while run(tool, &del) {}
+            ipt(tool, &["-w", "-X", QCHAIN]);
         }
     }
+    *QUIC.lock().unwrap() = on.then(Default::default);
     ok
+}
+
+/// Is the QUIC → TCP switch active?
+pub fn quic_active() -> bool {
+    QUIC.lock().unwrap().is_some()
 }
 
 /// DNS servers of the network itself (router / modem), from resolv.conf —
@@ -594,4 +603,19 @@ pub fn notify(title: &str, body: &str) {
         c.args(["-a", "hy2tui", "-i", "network-vpn", &title, &body]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let _ = c.status();
     });
+}
+
+#[cfg(test)]
+mod quic_tests {
+    #[test]
+    #[ignore]
+    fn quic_chain_roundtrip() {
+        assert!(super::quic_block("hy2test0", true));
+        super::quic_deny(&["203.0.113.5".parse().unwrap(), "203.0.113.5".parse().unwrap()]);
+        let out = std::process::Command::new("iptables").args(["-S", super::QCHAIN]).output().unwrap();
+        let t = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(t.matches("203.0.113.5").count(), 1, "{t}");
+        super::quic_block("hy2test0", false);
+        assert!(!std::process::Command::new("iptables").args(["-S", super::QCHAIN]).status().unwrap().success());
+    }
 }
