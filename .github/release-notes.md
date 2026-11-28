@@ -1,19 +1,13 @@
-**hy2tui 0.2.0** — a fast terminal Hysteria2 VPN for Linux.
+**hy2tui 0.2.1**
 
-### Download
-- `hy2tui-linux-x86_64` — one file, the hysteria core is built in.
-
-```bash
-chmod +x hy2tui-linux-x86_64 && sudo install -m755 hy2tui-linux-x86_64 /usr/local/bin/hy2tui
-hy2tui
-```
+### Fixed
+- **Typing in fields:** Backspace (also when the terminal sends Ctrl+H/DEL), holding it down, Ctrl+W (word), Ctrl+U (all), paste — in every input.
+- **Discord voice, Go Live, streams, calls:** HTTP/3 → TCP now applies only to web sites; voice servers keep UDP. A STUN check after connecting shows in `L` whether the server passes UDP at all (if not, Discord shows "RTC connecting / No route" — a server setting). `q` in `L` toggles HTTP/3 → TCP live.
+- **Speed test:** live speedometer, several test servers (Cloudflare, Hetzner, OVH, Tele2), clear errors.
 
 ### New
-- **Own key, automatically:** the first start gets this computer's key from the SocioCyberneering server; a key that doesn't connect within 10 s is renewed by itself. `R` renews by hand.
-- **Faster web, no endless Cloudflare checks:** HTTP/3 (QUIC) goes over TCP through the tunnel; Discord voice/streams and calls keep UDP.
-- **notToVPN white list** (`n`): add/remove sites and zones, works at once — in TUN mode and through the browser proxy, with your router's DNS. `b` on a connection sends that site there.
-- **Firefox uses hy2tui's DNS** (DNS-over-HTTPS canary), so nothing goes around the tunnel's DNS.
-- **Speed test** (`s`), **health check** (`L`), **traffic per day** (`u`), connection grade A+…F, desktop notifications.
-- Exit IP looked up once per connection; UDP check per connection.
+- **`+` anywhere:** add a site to the white list at once (paste a full link — it becomes the domain).
+- **Traffic graphs** (`u`): last 24 hours, 30 days, 12 months — animated bars, local time.
 
-Check the file: `sha256sum -c hy2tui-linux-x86_64.sha256`
+### Download
+`hy2tui-linux-x86_64` — `chmod +x hy2tui-linux-x86_64 && sudo install -m755 hy2tui-linux-x86_64 /usr/local/bin/hy2tui`
