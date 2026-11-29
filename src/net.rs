@@ -276,30 +276,22 @@ pub fn discord_check(tun: &str) -> Result<String, String> {
 /// Addresses that a call/voice service (Discord, Telegram…) resolved to.
 /// Cloudflare and others share one IP between thousands of sites: a .ru
 /// site on the same IP must not pull Discord out of the tunnel (direct
-/// route → blocked by the ISP → voice reconnects forever), and a web site
-/// on the same IP must not switch Discord's UDP 443 off.
+/// route → blocked by the ISP → voice reconnects forever).
 static PROTECTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<std::net::IpAddr>>> = std::sync::LazyLock::new(Default::default);
 
 pub fn is_protected(ip: &std::net::IpAddr) -> bool {
     PROTECTED.lock().unwrap().contains(ip)
 }
 
-/// Remember a voice service's addresses; undo any QUIC rule on them.
+/// Remember a voice service's addresses (they never go direct).
+/// The QUIC → TCP switch is NOT undone for them: those IPs are shared with
+/// thousands of web sites (Google, Cloudflare), and HTTP/3 inside the
+/// tunnel is what made the web slow. Calls don't use UDP 443 anyway.
 pub fn protect(ips: &[std::net::IpAddr]) {
-    let new: Vec<_> = {
-        let mut p = PROTECTED.lock().unwrap();
-        ips.iter().filter(|ip| !ip.is_unspecified() && p.insert(**ip)).copied().collect()
-    };
-    if new.is_empty() {
-        return;
-    }
-    let mut g = QUIC.lock().unwrap();
-    if let Some(set) = g.as_mut() {
-        for ip in new {
-            if set.remove(&ip) {
-                let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
-                ipt(tool, &["-w", "-D", QCHAIN, "-d", &ip.to_string(), "-j", "REJECT"]);
-            }
+    let mut p = PROTECTED.lock().unwrap();
+    for ip in ips {
+        if !ip.is_unspecified() {
+            p.insert(*ip);
         }
     }
 }
@@ -316,7 +308,7 @@ pub fn quic_deny(ips: &[std::net::IpAddr]) {
         set.clear();
     }
     for ip in ips {
-        if !ip.is_unspecified() && !is_protected(ip) && set.insert(*ip) {
+        if !ip.is_unspecified() && set.insert(*ip) {
             let tool = if ip.is_ipv6() { "ip6tables" } else { "iptables" };
             ipt(tool, &["-w", "-A", QCHAIN, "-d", &ip.to_string(), "-j", "REJECT"]);
         }
