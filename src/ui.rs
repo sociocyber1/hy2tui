@@ -215,8 +215,10 @@ fn draw_engine(f: &mut Frame, app: &App) {
         match &xver {
             Some(v) => Span::styled(format!("installed: Xray {v}"), Style::new().fg(DOWN)),
             None if app.downloads.iter().any(|(n, _, _)| n == "Xray") => Span::styled("downloading…", Style::new().fg(WARN)),
+            None if crate::embedded::xray_version().is_some() => Span::styled("built into hy2tui — unpacked on the first connect", Style::new().fg(DOWN)),
             None => Span::styled("not installed yet — press u to download", Style::new().fg(WARN)),
         },
+        Span::styled(crate::embedded::xray_version().map(|v| format!("   built-in {v} · updates from GitHub")).unwrap_or_default(), Style::new().fg(DIM)),
     ]));
     l.push(Line::raw(""));
     l.push(Line::from(vec![

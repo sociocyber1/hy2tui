@@ -551,6 +551,13 @@ impl App {
             return (Engine::Hysteria, None);
         }
         let bin = crate::xray::path(&self.paths);
+        if !self.xray_installing && crate::xray::version(&bin).is_none() && crate::embedded::xray_version().is_some() {
+            // built into hy2tui: unpack now (a second), no download needed
+            match crate::embedded::extract_xray(&self.paths) {
+                Ok(_) => self.xray_installed = crate::xray::version(&bin),
+                Err(e) => self.log(Level::Warn, format!("built-in Xray: {e:#}")),
+            }
+        }
         let Some(ver) = crate::xray::version(&bin) else {
             self.start_xray_install();
             self.engine_note = "hysteria core — downloading Xray, switching when ready".into();
@@ -591,8 +598,16 @@ impl App {
             return;
         }
         self.xray_installing = true;
-        let dl = self.dl_opts("Xray");
         let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
+        // built into hy2tui: unpack it, nothing to download
+        if let Some(v) = crate::embedded::xray_version() {
+            std::thread::spawn(move || {
+                let r = crate::embedded::extract_xray(&paths).map(|_| Some(v.to_string())).map_err(|e| format!("built-in Xray: {e:#}"));
+                let _ = tx.send(Probe::XrayReady(r));
+            });
+            return;
+        }
+        let dl = self.dl_opts("Xray");
         std::thread::spawn(move || {
             let r = crate::updater::update_xray(&paths, &dl).map_err(|e| format!("{e:#}"));
             let _ = tx.send(Probe::XrayReady(r));
@@ -1091,7 +1106,8 @@ impl App {
                     match res {
                         Ok(v) => {
                             let v = v.or_else(|| crate::xray::version(&crate::xray::path(&self.paths))).unwrap_or_default();
-                            self.log(Level::Info, format!("Xray {v} downloaded (sha256 ok)"));
+                            let how = if crate::embedded::xray_version() == Some(v.as_str()) { "unpacked from hy2tui" } else { "downloaded" };
+                            self.log(Level::Info, format!("Xray {v} {how} (sha256 ok)"));
                             // on the stand-in hysteria core right now: switch while the link is quiet
                             let on_stand_in = self.session.as_ref().is_some_and(|s| s.engine == Engine::Hysteria)
                                 && self.store.settings.engine == "xray" && self.xray_off_until.is_none();
@@ -1964,9 +1980,22 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
 
     let mut app = App::new(paths, store, core_path);
     app.xray_installed = crate::xray::version(&crate::xray::path(&app.paths));
-    // the Xray engine needs Xray: fetch it right away, before the tunnel is up
-    if app.store.settings.engine == "xray" && app.xray_installed.is_none() {
-        app.start_xray_install();
+    // the Xray engine needs Xray: the built-in one (or a download) right away;
+    // a copy older than the built-in one is replaced
+    let older = match (&app.xray_installed, crate::embedded::xray_version()) {
+        (Some(have), Some(built)) => crate::embedded::newer(built, have),
+        _ => false,
+    };
+    if app.store.settings.engine == "xray" && (app.xray_installed.is_none() || older) {
+        if crate::embedded::xray_version().is_some() {
+            // ~1 s, before the first connect: no race with it
+            match crate::embedded::extract_xray(&app.paths) {
+                Ok(p) => app.xray_installed = crate::xray::version(&p),
+                Err(e) => app.log(Level::Warn, format!("built-in Xray: {e:#}")),
+            }
+        } else {
+            app.start_xray_install();
+        }
     }
     app.usage = crate::extras::Usage::load(app.paths.data_dir.join("usage.tsv"));
     // start from a clean network: leftovers of crashes or of a closed CyberVPN
