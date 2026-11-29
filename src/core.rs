@@ -110,7 +110,7 @@ pub fn install_core(paths: &Paths, o: &InstallOpts) -> Result<PathBuf> {
 async fn install_core_async(paths: &Paths, o: &InstallOpts) -> Result<PathBuf> {
     use crate::download::{self, Opts};
     let asset = asset_name()?;
-    let dl = Opts { jobs: o.jobs, proxy: o.proxy.clone() };
+    let dl = Opts { jobs: o.jobs, proxy: o.proxy.clone(), ..Default::default() };
     let base = o.base.trim_end_matches('/');
 
     // latest/download/<asset> redirects to download/<tag>/<asset>: learn the tag

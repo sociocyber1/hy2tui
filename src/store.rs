@@ -75,6 +75,9 @@ pub struct Settings {
     pub engine: String,
     /// Update the cores in the background while connected.
     pub auto_update_core: bool,
+    /// Core downloads: "vpn" (through the tunnel when connected) or
+    /// "direct" (noVPN: straight over Wi-Fi/Ethernet, around the tunnel).
+    pub download_via: String,
 }
 
 impl Default for Settings {
@@ -105,6 +108,7 @@ impl Default for Settings {
             notify: true,
             engine: "xray".into(),
             auto_update_core: true,
+            download_via: "vpn".into(),
         }
     }
 }

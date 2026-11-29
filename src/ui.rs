@@ -115,7 +115,139 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::Dashboard => draw_dashboard(f, body, app),
     }
     draw_footer(f, footer, app);
+    if !app.downloads.is_empty() && !matches!(app.popup, Popup::Engine) {
+        draw_download_strip(f, body, app);
+    }
     draw_popup(f, app);
+}
+
+/// Animated download bar: gradient fill, a light running over the filled
+/// part, a pulsing head; unknown size → a bouncing block.
+fn dl_bar(frac: Option<f64>, w: usize, frame: u64) -> Vec<Span<'static>> {
+    let grad = |t: f64| {
+        // ACCENT (purple) → TITLE (blue) → DOWN (green)
+        let (a, b, k) = if t < 0.5 { ((203.0, 166.0, 247.0), (137.0, 180.0, 250.0), t * 2.0) } else { ((137.0, 180.0, 250.0), (166.0, 227.0, 161.0), (t - 0.5) * 2.0) };
+        let m = |x: f64, y: f64| (x + (y - x) * k) as u8;
+        Color::Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+    };
+    let mut v = vec![];
+    match frac {
+        Some(fr) => {
+            let cells = fr.clamp(0.0, 1.0) * w as f64;
+            let full = cells.floor() as usize;
+            let shine = (frame as usize) % (full.max(1) + 6);
+            for i in 0..w {
+                if i < full {
+                    let glow = shine >= 3 && i + 3 == shine || i + 2 == shine || i + 4 == shine && shine >= 4;
+                    let c = if glow { Color::Rgb(245, 245, 255) } else { grad(i as f64 / w as f64) };
+                    v.push(Span::styled("█", Style::new().fg(c)));
+                } else if i == full && fr < 1.0 {
+                    let parts = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+                    let p = ((cells - full as f64) * 7.0) as usize;
+                    let c = if frame % 4 < 2 { grad(i as f64 / w as f64) } else { Color::Rgb(245, 245, 255) };
+                    v.push(Span::styled(parts[p.min(6)], Style::new().fg(c)));
+                } else {
+                    v.push(Span::styled("░", Style::new().fg(BORDER)));
+                }
+            }
+        }
+        None => {
+            let span = 6usize;
+            let period = (w - span) * 2;
+            let t = (frame as usize) % period.max(1);
+            let pos = if t < w - span { t } else { period - t };
+            for i in 0..w {
+                let on = i >= pos && i < pos + span;
+                v.push(if on { Span::styled("█", Style::new().fg(grad(i as f64 / w as f64))) } else { Span::styled("░", Style::new().fg(BORDER)) });
+            }
+        }
+    }
+    v
+}
+
+fn dl_lines(app: &App, w: usize) -> Vec<Line<'static>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let via = if app.store.settings.download_via == "direct" { "noVPN" } else { "VPN" };
+    let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][(app.frame % 10) as usize];
+    let mut l = vec![];
+    for (name, p, t0) in &app.downloads {
+        let (total, have, speed, streams) = (p.total.load(Relaxed), p.have.load(Relaxed), p.speed.load(Relaxed), p.streams.load(Relaxed));
+        let frac = (total > 0).then(|| have as f64 / total as f64);
+        let mut s = vec![Span::styled(format!("  {spin} "), Style::new().fg(ACCENT).bold()), Span::styled(format!("{name:<12}"), Style::new().fg(TEXT).bold())];
+        s.extend(dl_bar(frac, w, app.frame));
+        let info = match frac {
+            Some(fr) => {
+                let eta = if speed > 0 { format!("{}s", total.saturating_sub(have) / speed.max(1)) } else { "…".into() };
+                format!("  {:>3.0}%  {}/s  {} streams  {via}  eta {eta}", fr * 100.0, fmt_bytes(speed as f64), streams)
+            }
+            None => format!("  asking GitHub… {}s  {via}", t0.elapsed().as_secs()),
+        };
+        s.push(Span::styled(info, Style::new().fg(DIM)));
+        l.push(Line::from(s));
+    }
+    l
+}
+
+fn draw_download_strip(f: &mut Frame, body: Rect, app: &App) {
+    let n = app.downloads.len() as u16;
+    let h = n + 2;
+    if body.height < h + 2 || body.width < 60 {
+        return;
+    }
+    let r = Rect { x: body.x + 1, y: body.y + body.height - h, width: body.width - 2, height: h };
+    f.render_widget(Clear, r);
+    let w = (r.width as usize).saturating_sub(70).clamp(10, 40);
+    f.render_widget(Paragraph::new(dl_lines(app, w)).block(panel("downloading cores · e engine").border_style(Style::new().fg(ACCENT))), r);
+}
+
+fn draw_engine(f: &mut Frame, app: &App) {
+    let s = &app.store.settings;
+    let xr = s.engine == "xray";
+    let xver = app.xray_installed.clone();
+    let pick = |on: bool| if on { Span::styled(" ● ", Style::new().fg(DOWN).bold()) } else { Span::styled(" ○ ", Style::new().fg(DIM)) };
+    let mut l = vec![Line::raw("")];
+    l.push(Line::from(vec![
+        Span::raw("  "), pick(xr), Span::styled("1  Xray", Style::new().fg(if xr { TEXT } else { DIM }).bold()),
+        Span::styled("      like v2rayNG: Chrome-like QUIC, harder for the ISP to spot", Style::new().fg(DIM)),
+    ]));
+    l.push(Line::from(vec![
+        Span::raw("        "),
+        match &xver {
+            Some(v) => Span::styled(format!("installed: Xray {v}"), Style::new().fg(DOWN)),
+            None if app.downloads.iter().any(|(n, _, _)| n == "Xray") => Span::styled("downloading…", Style::new().fg(WARN)),
+            None => Span::styled("not installed yet — press u to download", Style::new().fg(WARN)),
+        },
+    ]));
+    l.push(Line::raw(""));
+    l.push(Line::from(vec![
+        Span::raw("  "), pick(!xr), Span::styled("2  hysteria", Style::new().fg(if !xr { TEXT } else { DIM }).bold()),
+        Span::styled("  the official core (also the automatic stand-in for Xray)", Style::new().fg(DIM)),
+    ]));
+    l.push(Line::from(vec![Span::raw("        "), Span::styled(format!("installed: {}", app.core_version), Style::new().fg(DOWN))]));
+    l.push(Line::raw(""));
+    if app.session.is_some() {
+        l.push(Line::from(vec![Span::styled("  now: ", Style::new().fg(DIM)), Span::styled(app.engine_note.clone(), Style::new().fg(TEXT))]));
+        l.push(Line::raw(""));
+    }
+    let direct = s.download_via == "direct";
+    l.push(Line::from(vec![
+        Span::styled("  downloads go ", Style::new().fg(DIM)),
+        Span::styled(if direct { " noVPN " } else { " VPN " }, Style::new().fg(Color::Black).bg(if direct { WARN } else { DOWN }).bold()),
+        Span::styled(if direct { "  straight over Wi-Fi/Ethernet, around the tunnel" } else { "  through the tunnel when connected" }, Style::new().fg(DIM)),
+    ]));
+    l.push(Line::raw(""));
+    if !app.downloads.is_empty() {
+        l.extend(dl_lines(app, 24));
+        l.push(Line::raw(""));
+    }
+    let mut keys = vec![Span::raw("  ")];
+    for (k, t) in [("1/2", "engine"), ("←→", "switch"), ("u", "download / update cores"), ("v", "VPN / noVPN"), ("Esc", "close")] {
+        keys.extend(key(k, t));
+    }
+    l.push(Line::from(keys));
+    let r = centered(f.area(), 96, l.len() as u16 + 3);
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(l).block(panel("engine").border_style(Style::new().fg(ACCENT))), r);
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
@@ -166,12 +298,12 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     match app.screen {
         Screen::Profiles => {
             for (k, l) in [("⏎", "connect"), ("v", "paste link"), ("R", "new key"), ("m", "mode"), ("+", "site → direct"), ("n", "white list"), ("D", "DNS"),
-                           ("L", "health"), ("u", "usage"), ("b", "bandwidth"), ("r", "rename"), ("d", "delete"), ("Tab", "dashboard"), ("q", "quit")] {
+                           ("L", "health"), ("e", "engine"), ("u", "usage"), ("b", "bandwidth"), ("r", "rename"), ("d", "delete"), ("Tab", "dashboard"), ("q", "quit")] {
                 s.extend(key(k, l));
             }
         }
         Screen::Dashboard => {
-            let mut keys = vec![("1-4", "tabs"), ("s", "speed test"), ("L", "health"), ("u", "usage"), ("R", "new key"), ("x", "disconnect")];
+            let mut keys = vec![("1-4", "tabs"), ("s", "speed test"), ("L", "health"), ("e", "engine"), ("u", "usage"), ("R", "new key"), ("x", "disconnect")];
             match app.tab {
                 Tab::Overview => keys.push(("i", "refresh IP")),
                 Tab::Connections => { keys.push(("↑↓", "scroll")); keys.push(("b", "top site → direct")); keys.push(("o", "open only")); }
@@ -935,6 +1067,7 @@ fn draw_popup(f: &mut Frame, app: &App) {
             );
         }
         Popup::Health => draw_health(f, app),
+        Popup::Engine => draw_engine(f, app),
         Popup::Direct { sel, adding } => draw_direct(f, app, *sel, adding.as_deref()),
         Popup::Usage { view, since } => draw_usage(f, app, *view, *since),
         Popup::Speed => draw_speed(f, app),
@@ -1008,6 +1141,38 @@ mod render_tests {
         });
         store.profiles.push(Profile { name: "backup".into(), uri: "hy2://pw@203.0.113.9:443".into(), ..Default::default() });
         App::new(Paths::detect(), store, None)
+    }
+
+    /// The engine popup and the download strip, with downloads running.
+    #[test]
+    fn engine_popup_and_download_bars() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut app = demo();
+        let p = std::sync::Arc::new(crate::download::Progress::default());
+        p.total.store(30_000_000, Relaxed);
+        p.have.store(12_600_000, Relaxed);
+        p.speed.store(4_200_000, Relaxed);
+        p.streams.store(8, Relaxed);
+        let q = std::sync::Arc::new(crate::download::Progress::default());
+        app.downloads = vec![("Xray".into(), p, Instant::now()), ("hysteria".into(), q, Instant::now())];
+        app.frame = 7;
+        app.popup = Popup::Engine;
+        let s = dump(&app, 120, 32);
+        if std::env::var("SHOW").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("1  Xray") && s.contains("2  hysteria"));
+        assert!(s.contains(" VPN ") && s.contains("42%") && s.contains("8 streams"));
+        assert!(s.contains("asking GitHub"));
+        app.popup = Popup::None;
+        let d = dump(&app, 120, 32);
+        if std::env::var("SHOW").is_ok() {
+            println!("{d}");
+        }
+        assert!(d.contains("downloading cores"));
+        app.store.settings.download_via = "direct".into();
+        app.popup = Popup::Engine;
+        assert!(dump(&app, 120, 32).contains(" noVPN "));
     }
 
     #[test]

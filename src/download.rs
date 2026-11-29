@@ -27,6 +27,31 @@ const MAX_IDLE_ROUNDS: u32 = 60; // ~25 min without a single byte → give up (r
 pub struct Opts {
     pub jobs: usize,
     pub proxy: Option<String>,
+    /// no terminal output (the TUI is on screen); progress goes to `progress`
+    pub quiet: bool,
+    pub progress: Option<Arc<Progress>>,
+    /// bind to this network interface (e.g. "wlan0"): around the VPN
+    pub iface: Option<String>,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Opts { jobs: 8, proxy: None, quiet: false, progress: None, iface: None }
+    }
+}
+
+/// Live numbers for a progress bar in the TUI.
+#[derive(Default)]
+pub struct Progress {
+    pub total: AtomicU64,
+    pub have: AtomicU64,
+    /// bytes per second (smoothed)
+    pub speed: AtomicU64,
+    pub streams: AtomicU64,
+}
+
+macro_rules! say {
+    ($o:expr, $($t:tt)*) => { if !$o.quiet { eprintln!($($t)*); } };
 }
 
 pub fn client(opts: &Opts, follow: bool) -> Result<Client> {
@@ -35,6 +60,9 @@ pub fn client(opts: &Opts, follow: bool) -> Result<Client> {
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(15))
         .redirect(if follow { reqwest::redirect::Policy::limited(10) } else { reqwest::redirect::Policy::none() });
+    if let Some(i) = &opts.iface {
+        b = b.interface(i);
+    }
     if let Some(p) = &opts.proxy {
         b = b.proxy(reqwest::Proxy::all(p).context("bad --proxy URL")?);
     }
@@ -195,13 +223,17 @@ async fn fetch_chunk(c: &Client, sh: &Shared, i: usize) -> Result<()> {
 pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dyn Fn(&Path)) -> Result<()> {
     let c = client(opts, true)?;
     let c_noredir = client(opts, false)?;
-    let mut res = resolve_retry(&c_noredir, url).await?;
+    let mut res = resolve_retry(&c_noredir, url, opts).await?;
     let part: PathBuf = dest.with_extension("part");
     let state: PathBuf = dest.with_extension("state");
 
     let Some(total) = res.size.filter(|_| res.ranges) else {
-        eprintln!("server does not support ranges — single stream, no resume");
+        say!(opts, "server does not support ranges — single stream, no resume");
         let bytes = c.get(&res.url).send().await?.error_for_status()?.bytes().await?;
+        if let Some(p) = &opts.progress {
+            p.total.store(bytes.len() as u64, Ordering::Relaxed);
+            p.have.store(bytes.len() as u64, Ordering::Relaxed);
+        }
         fs::write(&part, &bytes)?;
         fs::rename(&part, dest)?;
         return Ok(());
@@ -232,9 +264,14 @@ pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dy
     });
     let have0 = sh.have();
     if have0 > 0 {
-        eprintln!("resuming: {} of {} already downloaded", human(have0 as f64), human(total as f64));
+        say!(opts, "resuming: {} of {} already downloaded", human(have0 as f64), human(total as f64));
     }
-    eprintln!("downloading {} with {jobs} streams ({n} chunks)", human(total as f64));
+    say!(opts, "downloading {} with {jobs} streams ({n} chunks)", human(total as f64));
+    if let Some(p) = &opts.progress {
+        p.total.store(total, Ordering::Relaxed);
+        p.have.store(have0, Ordering::Relaxed);
+        p.streams.store(jobs as u64, Ordering::Relaxed);
+    }
     save_state(&sh, &state, key);
     owner(&state);
 
@@ -242,7 +279,8 @@ pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dy
     let stop = Arc::new(AtomicBool::new(false));
     let ticker = {
         let (sh, stop, state, key) = (sh.clone(), stop.clone(), state.clone(), key.to_string());
-        let tty = std::io::stderr().is_terminal();
+        let tty = std::io::stderr().is_terminal() && !opts.quiet;
+        let prog = opts.progress.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
             let mut last = (sh.have(), Instant::now());
@@ -257,6 +295,10 @@ pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dy
                 speed = if speed == 0.0 { inst } else { speed * 0.8 + inst * 0.2 };
                 last = (have, Instant::now());
                 if n.is_multiple_of(2) { save_state(&sh, &state, &key); }
+                if let Some(p) = &prog {
+                    p.have.store(have, Ordering::Relaxed);
+                    p.speed.store(speed as u64, Ordering::Relaxed);
+                }
                 if tty {
                     let frac = have as f64 / sh.total as f64;
                     let eta = if speed > 1.0 { format!("{:.0}s", (sh.total - have) as f64 / speed) } else { "…".into() };
@@ -309,21 +351,28 @@ pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dy
                 }
             }
             let err = sh.last_err.lock().unwrap().clone();
-            eprintln!("\n  connection problem: {}", err.chars().take(90).collect::<String>());
+            say!(opts, "\n  connection problem: {}", err.chars().take(90).collect::<String>());
             let wait = if idle_rounds == 0 { 1 } else { backoff };
-            eprintln!("  continuing in {wait}s from {} (nothing is lost)", human(sh.have() as f64));
+            say!(opts, "  continuing in {wait}s from {} (nothing is lost)", human(sh.have() as f64));
             tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     };
 
-    let outcome = tokio::select! {
-        r = run => r,
-        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+    // in the TUI Ctrl-C is a key, not a signal: don't grab SIGINT there
+    let outcome = if opts.quiet {
+        run.await
+    } else {
+        tokio::select! {
+            r = run => r,
+            _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("interrupted")),
+        }
     };
     stop.store(true, Ordering::Relaxed);
     let _ = ticker.await;
     save_state(&sh, &state, key);
-    eprintln!();
+    if !opts.quiet {
+        eprintln!();
+    }
 
     match outcome {
         Ok(()) => {
@@ -340,13 +389,13 @@ pub async fn download(url: &str, dest: &Path, key: &str, opts: &Opts, owner: &dy
     }
 }
 
-async fn resolve_retry(c: &Client, url: &str) -> Result<Resolved> {
+async fn resolve_retry(c: &Client, url: &str, opts: &Opts) -> Result<Resolved> {
     let mut wait = 2;
     for attempt in 1..=8 {
         match resolve(c, url).await {
             Ok(r) => return Ok(r),
             Err(e) => {
-                eprintln!("cannot reach server ({e:#}); retry {attempt}/8 in {wait}s");
+                say!(opts, "cannot reach server ({e:#}); retry {attempt}/8 in {wait}s");
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 wait = (wait * 2).min(30);
             }

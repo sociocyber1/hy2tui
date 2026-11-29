@@ -30,7 +30,8 @@ USAGE
   hy2tui connect [N]       open the TUI and connect to profile N (default: last used)
   hy2tui --proxy-only      switch to proxy-only mode (no root): browsers use
                            SOCKS5/HTTP 127.0.0.1:2080, nothing else changes
-  hy2tui update            download the newest hysteria and Xray cores now
+  hy2tui update [direct]   download the newest hysteria and Xray cores now
+                           (direct: around the VPN, straight over Wi-Fi)
                            (connected, hy2tui also does it in the background)
   hy2tui plain [N]         A/B test for calls: the bare hysteria core in TUN
                            mode, without hy2tui's DNS, rules and watchdog
@@ -219,7 +220,9 @@ fn real_main() -> Result<()> {
         }
         Some("update") => {
             // both cores now (the TUI also does this in the background)
-            for (name, r) in [("hysteria", updater::update_hysteria(&paths)), ("Xray", updater::update_xray(&paths))] {
+            // "hy2tui update direct" = around the VPN (noVPN)
+            let dl = updater::Dl { via_vpn: args.get(1).map(String::as_str) != Some("direct"), progress: None };
+            for (name, r) in [("hysteria", updater::update_hysteria(&paths, &dl)), ("Xray", updater::update_xray(&paths, &dl))] {
                 match r {
                     Ok(Some(v)) => println!("{name}: updated to {v} (sha256 ok)"),
                     Ok(None) => println!("{name}: up to date"),

@@ -55,6 +55,8 @@ pub enum Popup {
     Usage { view: u8, since: u64 },
     /// speed test (running or result)
     Speed,
+    /// engine (Xray / hysteria), core downloads with progress
+    Engine,
 }
 
 pub struct Session {
@@ -216,6 +218,11 @@ pub struct App {
     pub engine_note: String,
     pub xray_ver: String,
     xray_fail_note: Option<String>,
+    /// live core downloads for the progress bars: (name, progress, started)
+    pub downloads: Vec<(String, Arc<crate::download::Progress>, Instant)>,
+    xray_retry_at: Option<Instant>,
+    /// installed Xray version (cached: the UI must not run a process per frame)
+    pub xray_installed: Option<String>,
     upd_running: bool,
     upd_last: Option<Instant>,
     /// exit-IP lookup failed at: retry later, not in a loop
@@ -258,7 +265,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, downloads: vec![], xray_retry_at: None, xray_installed: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -504,6 +511,32 @@ impl App {
         self.save();
     }
 
+    fn spawn_core_update(&mut self) {
+        let ours = self.core_path.as_deref() == Some(self.paths.data_dir.join("bin/hysteria").as_path());
+        let xray = !self.xray_installing && (self.store.settings.engine == "xray" || crate::xray::path(&self.paths).is_file());
+        let hy = ours.then(|| self.dl_opts("hysteria"));
+        let xr = xray.then(|| self.dl_opts("Xray update"));
+        let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
+        std::thread::spawn(move || {
+            let mut out = vec![];
+            if let Some(dl) = hy {
+                match crate::updater::update_hysteria(&paths, &dl) {
+                    Ok(Some(v)) => out.push((false, format!("hysteria core updated to {v} — used from the next connect"))),
+                    Ok(None) => {}
+                    Err(e) => out.push((true, format!("hysteria core update: {e:#}"))),
+                }
+            }
+            if let Some(dl) = xr {
+                match crate::updater::update_xray(&paths, &dl) {
+                    Ok(Some(v)) => out.push((false, format!("Xray updated to {v} — used from the next connect"))),
+                    Ok(None) => {}
+                    Err(e) => out.push((true, format!("Xray update: {e:#}"))),
+                }
+            }
+            let _ = tx.send(Probe::CoreUpdate(out));
+        });
+    }
+
     /// Xray (like v2rayNG) if it's installed and didn't fail recently;
     /// links with insecure=1 get their certificate pinned first, as v2rayNG
     /// does (current Xray has no "skip verification").
@@ -558,11 +591,50 @@ impl App {
             return;
         }
         self.xray_installing = true;
+        let dl = self.dl_opts("Xray");
         let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
         std::thread::spawn(move || {
-            let r = crate::updater::update_xray(&paths).map_err(|e| format!("{e:#}"));
+            let r = crate::updater::update_xray(&paths, &dl).map_err(|e| format!("{e:#}"));
             let _ = tx.send(Probe::XrayReady(r));
         });
+    }
+
+    /// A download with a progress bar in the TUI, by the chosen route.
+    fn dl_opts(&mut self, name: &str) -> crate::updater::Dl {
+        let p = Arc::new(crate::download::Progress::default());
+        self.downloads.retain(|(n, _, _)| n != name);
+        self.downloads.push((name.to_string(), p.clone(), Instant::now()));
+        crate::updater::Dl { via_vpn: self.store.settings.download_via != "direct", progress: Some(p) }
+    }
+
+    /// [e] popup: switch the engine (reconnects when connected).
+    pub fn set_engine(&mut self, engine: &str) {
+        if self.store.settings.engine == engine {
+            return;
+        }
+        self.store.settings.engine = engine.to_string();
+        self.xray_off_until = None;
+        self.save();
+        self.toast(format!("Engine: {}", if engine == "xray" { "Xray (like v2rayNG)" } else { "hysteria core" }), false);
+        if engine == "xray" && crate::xray::version(&crate::xray::path(&self.paths)).is_none() {
+            self.start_xray_install();
+        }
+        if self.session.is_some() {
+            if let Some(i) = self.store.last_used {
+                self.disconnect();
+                self.connect(i);
+            }
+        }
+    }
+
+    /// [u] in the engine popup: check and download both cores now.
+    pub fn update_cores_now(&mut self) {
+        if self.upd_running {
+            return self.toast("Already updating the cores…", false);
+        }
+        self.upd_running = true;
+        self.upd_last = Some(Instant::now());
+        self.spawn_core_update();
     }
 
     /// First connect failure: tear the session down, reset leftover network
@@ -790,6 +862,15 @@ impl App {
         }
         self.last_watch = Instant::now();
         let now = Instant::now();
+        // Xray still missing (a download failed): try again — connected or not
+        if self.store.settings.engine == "xray" && !self.xray_installing
+            && self.xray_retry_at.is_some_and(|t| Instant::now() >= t)
+        {
+            self.xray_retry_at = None;
+            if crate::xray::version(&crate::xray::path(&self.paths)).is_none() {
+                self.start_xray_install();
+            }
+        }
 
         // network change?
         let sig = net::default_route();
@@ -1005,6 +1086,8 @@ impl App {
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
                 Probe::XrayReady(res) => {
                     self.xray_installing = false;
+                    self.xray_installed = crate::xray::version(&crate::xray::path(&self.paths));
+                    self.downloads.retain(|(n, _, _)| n != "Xray");
                     match res {
                         Ok(v) => {
                             let v = v.or_else(|| crate::xray::version(&crate::xray::path(&self.paths))).unwrap_or_default();
@@ -1022,11 +1105,22 @@ impl App {
                                 self.toast(format!("Xray {v} ready — used from the next connect"), false);
                             }
                         }
-                        Err(e) => self.log(Level::Warn, format!("Xray download failed: {e} (will retry on the next connect)")),
+                        Err(e) => {
+                            self.log(Level::Warn, format!("Xray download failed: {e} — retrying in 1 min (press e to change the route: VPN / noVPN)"));
+                            self.xray_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                        }
                     }
                 }
                 Probe::CoreUpdate(msgs) => {
                     self.upd_running = false;
+                    self.xray_installed = crate::xray::version(&crate::xray::path(&self.paths));
+                    if let Some(c) = &self.core_path {
+                        self.core_version = core::core_version(c);
+                    }
+                    self.downloads.retain(|(n, _, _)| n != "hysteria" && n != "Xray update");
+                    if msgs.is_empty() {
+                        self.toast("Cores are up to date", false);
+                    }
                     for (warn, m) in msgs {
                         self.log(if warn { Level::Warn } else { Level::Info }, m);
                     }
@@ -1299,6 +1393,7 @@ impl App {
 
         let connected = self.status == Status::Connected;
         let via = if self.store.settings.tun { None } else { sess.mixed.as_ref().map(|m| m.listen) };
+        let (sess_started, sess_conn) = (sess.started, sess.connected_at);
         if connected && !self.probing_lat && self.last_lat.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
             self.probing_lat = true;
             self.last_lat = Some(now);
@@ -1307,36 +1402,16 @@ impl App {
         }
         // fresh cores in the background (applied on the next connect)
         if connected && self.store.settings.auto_update_core && !self.upd_running
-            && sess.connected_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+            && sess_conn.is_some_and(|t| t.elapsed() > Duration::from_secs(60))
             && self.upd_last.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
         {
             self.upd_running = true;
             self.upd_last = Some(now);
-            let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
-            let ours = self.core_path.as_deref() == Some(self.paths.data_dir.join("bin/hysteria").as_path());
-            let xray = self.store.settings.engine == "xray" && !self.xray_installing;
-            std::thread::spawn(move || {
-                let mut out = vec![];
-                if ours {
-                    match crate::updater::update_hysteria(&paths) {
-                        Ok(Some(v)) => out.push((false, format!("hysteria core updated to {v} — used from the next connect"))),
-                        Ok(None) => {}
-                        Err(e) => out.push((true, format!("hysteria core update: {e:#}"))),
-                    }
-                }
-                if xray {
-                    match crate::updater::update_xray(&paths) {
-                        Ok(Some(v)) => out.push((false, format!("Xray updated to {v} — used from the next connect"))),
-                        Ok(None) => {}
-                        Err(e) => out.push((true, format!("Xray update: {e:#}"))),
-                    }
-                }
-                let _ = tx.send(Probe::CoreUpdate(out));
-            });
+            self.spawn_core_update();
         }
         // apps want data but little comes in: check whether the link crawls
         let demand: u64 = self.stats.conn_rate.iter().rev().take(20).sum();
-        if connected && self.store.settings.tun && !self.thr_probing && sess.started.elapsed() > Duration::from_secs(20)
+        if connected && self.store.settings.tun && !self.thr_probing && sess_started.elapsed() > Duration::from_secs(20)
             && self.thr_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
             && self.disp_down < 48.0 * 1024.0 && demand >= 4
         {
@@ -1379,6 +1454,35 @@ impl App {
         }
         // popups first
         match std::mem::replace(&mut self.popup, Popup::None) {
+            Popup::Engine => {
+                match k.code {
+                    KeyCode::Char('1') | KeyCode::Char('x') => self.set_engine("xray"),
+                    KeyCode::Char('2') | KeyCode::Char('h') => self.set_engine("hysteria"),
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                        let next = if self.store.settings.engine == "xray" { "hysteria" } else { "xray" };
+                        self.set_engine(next);
+                    }
+                    KeyCode::Char('v') => {
+                        let s = &mut self.store.settings;
+                        s.download_via = if s.download_via == "direct" { "vpn".into() } else { "direct".into() };
+                        let m = if s.download_via == "direct" { "downloads: noVPN (straight over Wi-Fi/Ethernet)" } else { "downloads: through the VPN" };
+                        self.save();
+                        self.toast(m, false);
+                    }
+                    KeyCode::Char('u') | KeyCode::Char('d') => {
+                        if self.store.settings.engine == "xray" && crate::xray::version(&crate::xray::path(&self.paths)).is_none() {
+                            self.xray_retry_at = None;
+                            self.start_xray_install();
+                        } else {
+                            self.update_cores_now();
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') | KeyCode::Enter => return,
+                    _ => {}
+                }
+                self.popup = Popup::Engine;
+                return;
+            }
             Popup::Health => {
                 if k.code == KeyCode::Char('q') {
                     self.toggle_quic();
@@ -1474,6 +1578,7 @@ impl App {
             KeyCode::Char('x') => self.disconnect(),
             KeyCode::Char('R') => self.renew_key(),
             KeyCode::Char('L') => self.popup = Popup::Health,
+            KeyCode::Char('e') => self.popup = Popup::Engine,
             KeyCode::Char('u') => self.popup = Popup::Usage { view: 0, since: self.frame },
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
             KeyCode::Char('v') | KeyCode::Char('p') => match net::read_clipboard() {
@@ -1562,6 +1667,7 @@ impl App {
             KeyCode::Char('n') => self.open_white_list(false),
             KeyCode::Char('+') => self.open_white_list(true),
             KeyCode::Char('L') => self.popup = Popup::Health,
+            KeyCode::Char('e') => self.popup = Popup::Engine,
             KeyCode::Char('u') => self.popup = Popup::Usage { view: 0, since: self.frame },
             KeyCode::Char('b') if matches!(self.tab, Tab::Connections | Tab::Dns) => self.bypass_top(),
             KeyCode::Char('D') => self.popup = Popup::Dns { sel: 0, adding: None, reset_armed: false },
@@ -1857,6 +1963,11 @@ pub fn run(paths: Paths, store: Store, core_path: Option<PathBuf>, autoconnect: 
     }
 
     let mut app = App::new(paths, store, core_path);
+    app.xray_installed = crate::xray::version(&crate::xray::path(&app.paths));
+    // the Xray engine needs Xray: fetch it right away, before the tunnel is up
+    if app.store.settings.engine == "xray" && app.xray_installed.is_none() {
+        app.start_xray_install();
+    }
     app.usage = crate::extras::Usage::load(app.paths.data_dir.join("usage.tsv"));
     // start from a clean network: leftovers of crashes or of a closed CyberVPN
     if crate::store::is_root() {

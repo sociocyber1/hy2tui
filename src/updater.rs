@@ -3,50 +3,73 @@
 //! Quiet (no terminal output — the TUI is on screen), SHA-256 checked,
 //! swapped atomically; a running core keeps its old file until reconnect.
 
+use crate::download::{self, Opts, Progress};
 use crate::store::Paths;
 use anyhow::{bail, Context, Result};
+use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-fn client(follow: bool) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .user_agent(concat!("hy2tui/", env!("CARGO_PKG_VERSION")));
-    if !follow {
-        b = b.redirect(reqwest::redirect::Policy::none());
+/// How to reach GitHub: `via_vpn` = normal routing (through the tunnel when
+/// connected); otherwise bound to the Wi-Fi/Ethernet interface, around it.
+#[derive(Clone, Default)]
+pub struct Dl {
+    pub via_vpn: bool,
+    pub progress: Option<Arc<Progress>>,
+}
+
+impl Dl {
+    fn opts(&self) -> Opts {
+        let iface = if self.via_vpn {
+            None
+        } else {
+            crate::net::default_route().and_then(|r| r.split_whitespace().next().map(str::to_string))
+        };
+        Opts { jobs: 8, proxy: None, quiet: true, progress: self.progress.clone(), iface }
     }
-    Ok(b.build()?)
 }
 
-/// "app/v2.6.5", "v26.11.9": the tag GitHub's "latest release" points to.
-async fn latest_tag(repo: &str) -> Result<String> {
-    let r = client(false)?.get(format!("https://github.com/{repo}/releases/latest")).send().await?;
-    let loc = r.headers().get("location").and_then(|v| v.to_str().ok()).context("no redirect from releases/latest")?;
-    let tag = loc.split("/releases/tag/").nth(1).context("unexpected redirect")?;
-    Ok(percent_encoding::percent_decode_str(tag).decode_utf8_lossy().into_owned())
+/// The release tag behind ".../releases/latest/download/<asset>" (this
+/// redirect works even where the "latest release" page is refused).
+async fn latest_tag(repo: &str, asset: &str, o: &Opts) -> Result<String> {
+    let c = download::client(o, false)?;
+    let r = download::resolve(&c, &format!("https://github.com/{repo}/releases/latest/download/{asset}")).await?;
+    r.hops
+        .iter()
+        .find_map(|h| {
+            let rest = h.split("/releases/download/").nth(1)?;
+            let t = rest.strip_suffix(&format!("/{asset}"))?;
+            (t != "latest").then(|| percent_encoding::percent_decode_str(t).decode_utf8_lossy().into_owned())
+        })
+        .context("GitHub did not say which release is the latest")
 }
 
-async fn get(url: &str) -> Result<Vec<u8>> {
-    let r = client(true)?.get(url).send().await?.error_for_status()?;
-    Ok(r.bytes().await?.to_vec())
+async fn text(url: &str, o: &Opts) -> Result<String> {
+    let c = download::client(o, true)?;
+    let mut last = None;
+    for i in 1..=4u64 {
+        match download::fetch_text(&c, url).await {
+            Ok(t) => return Ok(t),
+            Err(e) => {
+                last = Some(e);
+                tokio::time::sleep(Duration::from_secs(2 * i)).await;
+            }
+        }
+    }
+    Err(last.unwrap())
 }
 
-fn sha256_hex(b: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(b))
+fn sha256_file(p: &Path) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(fs::read(p)?)))
 }
 
-/// Write next to `dest`, make executable, rename over it (atomic).
-fn install(bytes: &[u8], dest: &Path, paths: &Paths) -> Result<()> {
-    let dir = dest.parent().context("bad path")?;
-    paths.mkdir(dir, 0o755)?;
-    let tmp = dest.with_extension("new");
-    fs::write(&tmp, bytes)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    fs::rename(&tmp, dest)?;
+/// Make executable and rename over `dest` (atomic: a running core keeps its file).
+fn install(tmp: &Path, dest: &Path, paths: &Paths) -> Result<()> {
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))?;
+    fs::rename(tmp, dest)?;
     paths.give_back(dest);
     Ok(())
 }
@@ -54,20 +77,24 @@ fn install(bytes: &[u8], dest: &Path, paths: &Paths) -> Result<()> {
 // ---------------------------------------------------------------- hysteria
 
 /// Update bin/hysteria (only the copy hy2tui manages). Some(version) if updated.
-pub fn update_hysteria(paths: &Paths) -> Result<Option<String>> {
+pub fn update_hysteria(paths: &Paths, dl: &Dl) -> Result<Option<String>> {
     let dest = paths.data_dir.join("bin/hysteria");
     let have = if dest.is_file() { crate::core::core_version(&dest) } else { String::new() };
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let o = dl.opts();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async {
-        let tag = latest_tag("apernet/hysteria").await?;
+        let asset = crate::core::asset_name()?;
+        let tag = latest_tag("apernet/hysteria", &asset, &o).await?;
         let version = tag.rsplit('/').next().unwrap_or(&tag).to_string();
         if version == have {
             return Ok(None);
         }
-        let asset = crate::core::asset_name()?;
         let base = format!("https://github.com/apernet/hysteria/releases/download/{}", tag.replace('/', "%2F"));
-        let bin = get(&format!("{base}/{asset}")).await?;
-        let hashes = String::from_utf8_lossy(&get(&format!("{base}/hashes.txt")).await?).into_owned();
+        let bin_dir = paths.data_dir.join("bin");
+        paths.mkdir(&bin_dir, 0o755)?;
+        let tmp = bin_dir.join("hysteria.update");
+        download::download(&format!("{base}/{asset}"), &tmp, &format!("{tag}/{asset}"), &o, &|p| paths.give_back(p)).await?;
+        let hashes = text(&format!("{base}/hashes.txt"), &o).await?;
         let want = hashes
             .lines()
             .find_map(|l| {
@@ -76,10 +103,11 @@ pub fn update_hysteria(paths: &Paths) -> Result<Option<String>> {
                 (f.rsplit('/').next() == Some(asset.as_str())).then(|| h.to_lowercase())
             })
             .context("no hash for the core in hashes.txt")?;
-        if sha256_hex(&bin) != want {
+        if sha256_file(&tmp)? != want {
+            let _ = fs::remove_file(&tmp);
             bail!("hysteria {version}: SHA-256 mismatch, not installed");
         }
-        install(&bin, &dest, paths)?;
+        install(&tmp, &dest, paths)?;
         Ok(Some(version))
     })
 }
@@ -103,33 +131,47 @@ pub fn dgst_sha256(dgst: &str) -> Option<String> {
     })
 }
 
-/// Install or update bin/xray. Some(version) if something new was installed.
-pub fn update_xray(paths: &Paths) -> Result<Option<String>> {
-    let dest = crate::xray::path(paths);
-    let have = crate::xray::version(&dest).unwrap_or_default();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+/// Download the latest Xray (if newer than `have`), verify, unzip.
+/// Some((version, binary)) — nothing is executed here.
+pub fn download_xray(paths: &Paths, dl: &Dl, have: &str) -> Result<Option<(String, Vec<u8>)>> {
+    let o = dl.opts();
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async {
-        let tag = latest_tag("XTLS/Xray-core").await?;
+        let asset = xray_asset()?;
+        let tag = latest_tag("XTLS/Xray-core", asset, &o).await?;
         let version = tag.trim_start_matches('v').to_string();
         if version == have {
             return Ok(None);
         }
-        let asset = xray_asset()?;
         let base = format!("https://github.com/XTLS/Xray-core/releases/download/{tag}");
-        let zip = get(&format!("{base}/{asset}")).await?;
-        let dgst = String::from_utf8_lossy(&get(&format!("{base}/{asset}.dgst")).await?).into_owned();
-        let want = dgst_sha256(&dgst).context("no SHA2-256 in the .dgst file")?;
-        if sha256_hex(&zip) != want {
+        let bin_dir = paths.data_dir.join("bin");
+        paths.mkdir(&bin_dir, 0o755)?;
+        let zip_path = bin_dir.join("xray.zip");
+        download::download(&format!("{base}/{asset}"), &zip_path, &format!("{tag}/{asset}"), &o, &|p| paths.give_back(p)).await?;
+        let want = dgst_sha256(&text(&format!("{base}/{asset}.dgst"), &o).await?).context("no SHA2-256 in the .dgst file")?;
+        if sha256_file(&zip_path)? != want {
+            let _ = fs::remove_file(&zip_path);
             bail!("Xray {version}: SHA-256 mismatch, not installed");
         }
-        let bin = unzip_one(&zip, "xray")?;
-        install(&bin, &dest, paths)?;
-        if crate::xray::version(&dest).is_none() {
-            let _ = fs::remove_file(&dest);
-            bail!("Xray {version} does not run on this system");
-        }
-        Ok(Some(version))
+        let bin = unzip_one(&fs::read(&zip_path)?, "xray")?;
+        let _ = fs::remove_file(&zip_path);
+        Ok(Some((version, bin)))
     })
+}
+
+/// Install or update bin/xray. Some(version) if something new was installed.
+pub fn update_xray(paths: &Paths, dl: &Dl) -> Result<Option<String>> {
+    let dest = crate::xray::path(paths);
+    let have = crate::xray::version(&dest).unwrap_or_default();
+    let Some((version, bin)) = download_xray(paths, dl, &have)? else { return Ok(None) };
+    let tmp = dest.with_extension("update");
+    fs::write(&tmp, bin)?;
+    install(&tmp, &dest, paths)?;
+    if crate::xray::version(&dest).is_none() {
+        let _ = fs::remove_file(&dest);
+        bail!("Xray {version} does not run on this system");
+    }
+    Ok(Some(version))
 }
 
 // ---------------------------------------------------------------- zip
@@ -197,13 +239,30 @@ mod tests {
         assert_eq!(dgst_sha256(d).as_deref(), Some("3f2a"));
     }
 
+    /// Real network: cargo test -- --ignored real_xray_download
+    #[test]
+    #[ignore]
+    fn real_xray_download() {
+        let dir = std::env::temp_dir().join(format!("hy2tui-upd-{}", std::process::id()));
+        let paths = Paths { config_dir: dir.clone(), config_file: dir.join("c.toml"), data_dir: dir.clone(), owner: None };
+        let p = Arc::new(Progress::default());
+        // downloaded, SHA-256 checked against .dgst, unzipped (not run)
+        let (v, bin) = download_xray(&paths, &Dl { via_vpn: true, progress: Some(p.clone()) }, "").unwrap().unwrap();
+        assert!(v.chars().next().unwrap().is_ascii_digit(), "{v}");
+        assert_eq!(&bin[..4], b"\x7fELF");
+        assert!(p.total.load(std::sync::atomic::Ordering::Relaxed) > 1_000_000);
+        assert_eq!(p.have.load(std::sync::atomic::Ordering::Relaxed), p.total.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// Real network (run by hand): cargo test -- --ignored latest_tags
     #[test]
     #[ignore]
     fn latest_tags() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let h = rt.block_on(latest_tag("apernet/hysteria")).unwrap();
-        let x = rt.block_on(latest_tag("XTLS/Xray-core")).unwrap();
+        let o = Dl { via_vpn: true, progress: None }.opts();
+        let h = rt.block_on(latest_tag("apernet/hysteria", "hysteria-linux-amd64", &o)).unwrap();
+        let x = rt.block_on(latest_tag("XTLS/Xray-core", "Xray-linux-64.zip", &o)).unwrap();
         assert!(h.starts_with("app/v"), "{h}");
         assert!(x.starts_with('v'), "{x}");
     }
