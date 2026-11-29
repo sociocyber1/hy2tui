@@ -1293,7 +1293,7 @@ fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
 }
 
 fn draw_health(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 100, 22);
+    let r = centered(f.area(), 100, 24);
     f.render_widget(Clear, r);
     let s = &app.store.settings;
     let sess = app.session.as_ref();
@@ -1304,13 +1304,27 @@ fn draw_health(f: &mut Frame, app: &App) {
         let xray = sess.is_some_and(|x| x.engine == crate::app::Engine::Xray);
         l.push(check(xray.then_some(true), "engine", app.engine_note.clone()));
     }
+    l.push(match &app.last_auto {
+        None => check(Some(true), "auto-reconnects", "none this run".into()),
+        Some((t, why)) => check(None, "auto-reconnects", format!("{} — last at {t}: {why}", app.auto_reconnects)),
+    });
+    if app.call_active() {
+        l.push(check(Some(true), "call in progress", "auto-repair paused while it runs".into()));
+    }
     l.push(if s.tun {
         check(Some(on && crate::net::iface_exists(&s.tun_name)), "whole system (TUN)", format!("device {}", s.tun_name))
     } else {
         check(None, "proxy only", format!("apps must use {}", s.proxy))
     });
     let dns_in = sess.is_some_and(|x| x.dns.is_some());
-    l.push(check(Some(dns_in || !s.tun), "DNS through the tunnel", if dns_in { format!("{} → {}", crate::dns::LISTEN_IP, s.dns.join(", ")) } else { "system DNS".into() }));
+    let fwd = sess.is_some_and(|x| x.dns_server.is_some());
+    l.push(check(Some(dns_in || !s.tun), "DNS through the tunnel", if dns_in && fwd {
+        format!("{} → {}   [f] hy2tui DNS off", crate::dns::LISTEN_IP, s.dns.join(", "))
+    } else if dns_in {
+        format!("{} directly, IPv6 off (hy2tui DNS off, like the phone)   [f] on", s.dns.join(", "))
+    } else {
+        "system DNS".into()
+    }));
     let srv = sess.and_then(|x| x.dns_server.as_ref());
     l.push(check(Some(srv.is_some()), "browser DNS-over-HTTPS off", if srv.is_some() { "Firefox told to use our DNS".into() } else { "—".into() }));
     l.push(match srv.map(|d| d.ipv6_on()) {

@@ -78,6 +78,10 @@ pub struct Settings {
     /// Core downloads: "vpn" (through the tunnel when connected) or
     /// "direct" (noVPN: straight over Wi-Fi/Ethernet, around the tunnel).
     pub download_via: String,
+    /// hy2tui's own DNS (127.0.53.53: logging, hides IPv6 when the server
+    /// has none, notToVPN, QUIC fix). Off = apps ask `dns` directly through
+    /// the tunnel, like the phone does (IPv6 is then switched off meanwhile).
+    pub dns_forwarder: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +113,7 @@ impl Default for Settings {
             engine: "xray".into(),
             auto_update_core: true,
             download_via: "vpn".into(),
+            dns_forwarder: true,
         }
     }
 }

@@ -33,8 +33,9 @@ USAGE
   hy2tui update [direct]   download the newest hysteria and Xray cores now
                            (direct: around the VPN, straight over Wi-Fi)
                            (connected, hy2tui also does it in the background)
-  hy2tui plain [N]         A/B test for calls: the bare hysteria core in TUN
-                           mode, without hy2tui's DNS, rules and watchdog
+  hy2tui plain [xray] [N]  A/B test for calls: the bare core in TUN mode,
+                           without hy2tui's DNS, rules and watchdog;
+                           xray = exactly the phone's (v2rayNG) setup
   hy2tui add [LINK…]       add hy2:// links (no args = read clipboard)
   hy2tui list              list profiles
   hy2tui install-core [-j N] [--proxy URL] [--force] [--embedded]
@@ -234,16 +235,28 @@ fn real_main() -> Result<()> {
             // A/B test: the bare hysteria core in TUN mode with nothing of
             // hy2tui around it — no DNS forwarder, no QUIC/notToVPN rules,
             // no watchdog. If calls work here but not in hy2tui, it's us.
+            // "hy2tui plain xray": the phone's setup (Xray, v2rayNG config)
             elevate()?;
             let store = Store::load(&paths)?;
-            let idx = args.get(1).and_then(|n| n.parse::<usize>().ok()).map(|n| n.saturating_sub(1)).or(store.last_used).unwrap_or(0);
+            let use_xray = args.iter().any(|a| a == "xray");
+            let idx = args.iter().skip(1).find_map(|n| n.parse::<usize>().ok()).map(|n| n.saturating_sub(1)).or(store.last_used).unwrap_or(0);
             let Some(profile) = store.profiles.get(idx).cloned() else { bail!("no profile #{} (hy2tui list)", idx + 1) };
             let uri = uri::Hy2Uri::parse(&profile.uri)?;
             let ips = net::resolve(&uri.host)?;
-            let Some(core_path) = ensure_core(&paths, &store)? else { bail!("no hysteria core") };
             let mut s = store.settings.clone();
             s.tun = true;
-            let cfg = core::build_config(&profile, &uri, &s, &ips, None);
+            let (core_path, cfg) = if use_xray {
+                let bin = xray::path(&paths);
+                if xray::version(&bin).is_none() {
+                    embedded::extract_xray(&paths)?;
+                }
+                let port = uri.ports.split([',', '-']).next().and_then(|p| p.trim().parse().ok()).unwrap_or(443);
+                let pin = if uri.insecure && uri.pin_sha256.is_none() { Some(xray::quic_cert_sha256(ips[0], port, uri.sni_or_host())?) } else { None };
+                (bin, xray::build_config(&profile, &uri, &s, &ips[0], None, pin.as_deref()))
+            } else {
+                let Some(c) = ensure_core(&paths, &store)? else { bail!("no hysteria core") };
+                (c, core::build_config(&profile, &uri, &s, &ips, None))
+            };
             let cfg_path = core::write_config(&cfg)?;
             let dns = net::DnsGuard::apply(&["1.1.1.1".to_string(), "8.8.8.8".to_string()])
                 .map_err(|e| eprintln!("warning: cannot set DNS ({e}); keeping the system DNS"))
@@ -257,11 +270,15 @@ fn real_main() -> Result<()> {
                 std::fs::read_to_string(p).ok().map(|v| (k.to_string(), v.trim().to_string()))
             }).collect();
             net::restore_sysctl(&v6keys.iter().map(|k| (k.to_string(), "1".to_string())).collect::<Vec<_>>());
-            eprintln!("plain mode: bare hysteria core, profile \"{}\", DNS 1.1.1.1 through the tunnel, IPv6 off for the test.", profile.name);
+            eprintln!("plain mode: bare {} core, profile \"{}\", DNS 1.1.1.1 through the tunnel, IPv6 off for the test.", if use_xray { "Xray (v2rayNG config)" } else { "hysteria" }, profile.name);
             eprintln!("Try the Discord call now. Ctrl+C to stop (DNS is restored).\n");
             unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN); }
             let mut cmd = std::process::Command::new(&core_path);
-            cmd.args(["client", "-c"]).arg(&cfg_path).env("HYSTERIA_DISABLE_UPDATE_CHECK", "true");
+            if use_xray {
+                cmd.args(["run", "-c"]).arg(&cfg_path);
+            } else {
+                cmd.args(["client", "-c"]).arg(&cfg_path).env("HYSTERIA_DISABLE_UPDATE_CHECK", "true");
+            }
             unsafe {
                 cmd.pre_exec(|| {
                     libc::signal(libc::SIGINT, libc::SIG_DFL);
@@ -269,7 +286,23 @@ fn real_main() -> Result<()> {
                     Ok(())
                 });
             }
-            let st = cmd.status();
+            let mut child = cmd.spawn()?;
+            // Xray only makes the TUN: route into it (hysteria routes by itself)
+            let routes = if use_xray {
+                let (mut v4, mut v6): (Vec<String>, Vec<String>) = (vec![], vec![]);
+                if s.bypass_lan {
+                    v4.extend(core::LAN_V4.iter().map(|x| x.to_string()));
+                    v6.extend(core::LAN_V6.iter().map(|x| x.to_string()));
+                }
+                match xray::Routes::up(&s.tun_name, &ips, &v4, &v6) {
+                    Ok(r) => Some(r),
+                    Err(e) => { eprintln!("{e:#}"); let _ = child.kill(); None }
+                }
+            } else {
+                None
+            };
+            let st = child.wait();
+            drop(routes);
             drop(dns);
             net::restore_sysctl(&v6old);
             let _ = std::fs::remove_file(&cfg_path);

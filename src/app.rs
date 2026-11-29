@@ -223,6 +223,9 @@ pub struct App {
     xray_retry_at: Option<Instant>,
     /// installed Xray version (cached: the UI must not run a process per frame)
     pub xray_installed: Option<String>,
+    /// automatic reconnects this run and the last reason (health check)
+    pub auto_reconnects: u32,
+    pub last_auto: Option<(String, String)>,
     upd_running: bool,
     upd_last: Option<Instant>,
     /// exit-IP lookup failed at: retry later, not in a loop
@@ -265,7 +268,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, downloads: vec![], xray_retry_at: None, xray_installed: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, downloads: vec![], xray_retry_at: None, xray_installed: None, auto_reconnects: 0, last_auto: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -473,7 +476,20 @@ impl App {
         let mut dns_server = None;
         let dns = if s.tun && s.override_dns {
             // our forwarder logs every query and maps IPs → domains
-            let servers = match DnsServer::start(&s.dns, self.dns_tx.clone(), bypass.clone().filter(|_| s.tun), s.ipv6 == "on", s.block_quic) {
+            let started = if s.dns_forwarder {
+                DnsServer::start(&s.dns, self.dns_tx.clone(), bypass.clone().filter(|_| s.tun), s.ipv6 == "on", s.block_quic)
+            } else {
+                // like the phone: apps ask the DNS servers directly; nothing
+                // hides IPv6 then, so switch it off while connected
+                for k in ["net.ipv6.conf.all.disable_ipv6", "net.ipv6.conf.default.disable_ipv6"] {
+                    if let Ok(old) = std::fs::read_to_string(format!("/proc/sys/{}", k.replace('.', "/"))) {
+                        sysctl_restore.push((k.to_string(), old.trim().to_string()));
+                    }
+                }
+                net::restore_sysctl(&[("net.ipv6.conf.all.disable_ipv6".to_string(), "1".to_string()), ("net.ipv6.conf.default.disable_ipv6".to_string(), "1".to_string())]);
+                Err(std::io::Error::other("hy2tui DNS switched off ([f] in L)"))
+            };
+            let servers = match started {
                 Ok(srv) => {
                     dns_server = Some(srv);
                     vec![crate::dns::LISTEN_IP.to_string()]
@@ -663,6 +679,8 @@ impl App {
     /// and reconnect. Used by the watchdog; spaced out 15 s → 2 min.
     fn repair_because(&mut self, why: &str) {
         let Some(idx) = self.store.last_used else { return };
+        self.auto_reconnects += 1;
+        self.last_auto = Some((crate::core::now_hms(), why.to_string()));
         self.auto_repaired = true;
         self.last_repair = Some(Instant::now());
         self.repairs += 1;
@@ -863,6 +881,13 @@ impl App {
         }
     }
 
+    /// A voice/video call is running through the tunnel: a steady stream of
+    /// packets both ways (voice ≈ 50/s each way) although little is
+    /// downloaded. The link works for it — never "repair" it then.
+    pub fn call_active(&self) -> bool {
+        self.stats.rx_pps_now >= 25 && self.stats.tx_pps_now >= 25
+    }
+
     // ------------------------------------------------------------ watchdog
 
     /// Keeps the VPN working on its own, like toggling Wi-Fi by hand did:
@@ -951,10 +976,10 @@ impl App {
             // call, retries) keep uploading into a dead tunnel. A busy
             // stream has plenty of download, so it never trips this.
             Some("connected, but nothing comes back")
-        } else if self.status == Status::Connected && self.thr_strikes >= 2 {
+        } else if self.status == Status::Connected && self.thr_strikes >= 2 && !self.call_active() {
             // two download tests in a row crawled while apps wanted data
             Some("the link is crawling")
-        } else if self.status == Status::Connected && up > Duration::from_secs(30) && self.disp_down < 64.0 * 1024.0
+        } else if self.status == Status::Connected && up > Duration::from_secs(30) && self.disp_down < 64.0 * 1024.0 && !self.call_active()
             && self.stats.lat_recent.len() >= 6
             && self.stats.lat_recent.iter().map(|v| v.unwrap_or(5000)).sum::<u64>() / 6 > 2000
         {
@@ -977,6 +1002,8 @@ impl App {
             let again = why == "the link is crawling" || self.last_repair.is_some_and(|t| t.elapsed() < Duration::from_secs(180));
             if managed && self.store.settings.auto_key && again && !self.key_busy && self.last_key.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                 let lasted = self.key_got.map(|t| format!(" (this port lasted {} min)", t.elapsed().as_secs() / 60)).unwrap_or_default();
+                self.auto_reconnects += 1;
+                self.last_auto = Some((crate::core::now_hms(), format!("{why} → fresh key")));
                 self.last_repair = Some(Instant::now());
                 self.repairs += 1;
                 self.disconnect();
@@ -1429,7 +1456,7 @@ impl App {
         let demand: u64 = self.stats.conn_rate.iter().rev().take(20).sum();
         if connected && self.store.settings.tun && !self.thr_probing && sess_started.elapsed() > Duration::from_secs(20)
             && self.thr_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-            && self.disp_down < 48.0 * 1024.0 && demand >= 4
+            && self.disp_down < 48.0 * 1024.0 && demand >= 4 && !self.call_active()
         {
             self.thr_probing = true;
             self.thr_last = Some(now);
@@ -1505,6 +1532,18 @@ impl App {
                     self.popup = Popup::Health;
                 } else if k.code == KeyCode::Char('v') {
                     self.start_voice_test();
+                    self.popup = Popup::Health;
+                } else if k.code == KeyCode::Char('f') {
+                    let on = !self.store.settings.dns_forwarder;
+                    self.store.settings.dns_forwarder = on;
+                    self.save();
+                    self.toast(if on { "hy2tui DNS on — reconnecting" } else { "hy2tui DNS off: apps ask 1.1.1.1 directly (like the phone) — reconnecting" }, false);
+                    if self.session.is_some() {
+                        if let Some(i) = self.store.last_used {
+                            self.disconnect();
+                            self.connect(i);
+                        }
+                    }
                     self.popup = Popup::Health;
                 }
                 return;
