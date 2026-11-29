@@ -124,13 +124,15 @@ pub struct Stats {
     pub lat: VecDeque<u64>,
     pub latency: Option<u64>,
     pub lat_fail: u32,
+    /// the last few probe results (None = failed), to spot a crawling link
+    pub lat_recent: VecDeque<Option<u64>>,
     pub public_ip: Option<String>,
     pub cpu: f64,
     pub rss_kb: u64,
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)), Voice(Option<(f64, f64, f64)>), Discord(Result<String, String>) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)), Voice(Option<(f64, f64, f64)>), Discord(Result<String, String>), Throughput(Option<f64>) }
 
 pub struct App {
     pub paths: Paths,
@@ -189,6 +191,12 @@ pub struct App {
     /// key API request running; when the last one started
     key_busy: bool,
     last_key: Option<Instant>,
+    /// when the current key arrived (to tell how long a port lasted)
+    key_got: Option<Instant>,
+    /// "is the link crawling?" download test: running, last run, bad results in a row
+    thr_probing: bool,
+    thr_last: Option<Instant>,
+    thr_strikes: u8,
     /// exit-IP lookup failed at: retry later, not in a loop
     ip_failed: Option<Instant>,
     repairs: u32,
@@ -229,7 +237,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -353,6 +361,8 @@ impl App {
 
         self.logs.clear();
         self.stats = Stats::default();
+        self.thr_strikes = 0;
+        self.thr_last = None;
         self.traffic = Traffic::default();
         self.dns_log.clear();
         self.tab = Tab::Overview;
@@ -620,6 +630,7 @@ impl App {
                 self.save();
                 let port = crate::uri::Hy2Uri::parse(&url).map(|u| u.ports.clone()).unwrap_or_default();
                 self.log(Level::Info, format!("new key received (port {port})"));
+                self.key_got = Some(Instant::now());
                 if self.store.settings.notify {
                     net::notify("hy2tui", "A fresh VPN key was received — connecting");
                 }
@@ -717,16 +728,45 @@ impl App {
             Some("the TUN device was not created")
         } else if matches!(self.status, Status::Connecting | Status::Reconnecting(_)) && up > Duration::from_secs(25) && sess.connected_at.is_none() {
             Some("still not connected after 25 s")
-        } else if self.status == Status::Connected && self.stats.lat_fail >= 8 && self.disp_down < 2048.0 && self.disp_up < 2048.0 {
-            // only when really nothing flows: a busy link (Discord stream,
-            // big download) can delay our probe, and a reconnect would cut
-            // every call
-            Some("connected, but nothing gets through")
+        } else if self.status == Status::Connected && self.stats.lat_fail >= 3 && self.disp_down < 2048.0 {
+            // nothing comes back: dead. Judged by download only — apps (a
+            // call, retries) keep uploading into a dead tunnel. A busy
+            // stream has plenty of download, so it never trips this.
+            Some("connected, but nothing comes back")
+        } else if self.status == Status::Connected && self.thr_strikes >= 2 {
+            // two download tests in a row crawled while apps wanted data
+            Some("the link is crawling")
+        } else if self.status == Status::Connected && up > Duration::from_secs(30) && self.disp_down < 64.0 * 1024.0
+            && self.stats.lat_recent.len() >= 6
+            && self.stats.lat_recent.iter().map(|v| v.unwrap_or(5000)).sum::<u64>() / 6 > 2000
+        {
+            // alive but crawling (the ISP throttles this port): the last six
+            // probes average > 2 s (a failure counts as 5 s) — and it's not
+            // just a busy link, little is coming in
+            Some("the link is crawling")
         } else {
             None
         };
         if let Some(why) = why {
             self.stats.lat_fail = 0;
+            self.stats.lat_recent.clear();
+            self.thr_strikes = 0;
+            // failing again soon after a reconnect: the ISP blocks/throttles
+            // this port, a reconnect won't help — get a fresh key (new port)
+            // a crawling port (the user saw: "very slow, then a new key fixed
+            // it") goes straight to a fresh key; a dead link first gets a
+            // plain reconnect (could be a Wi-Fi hiccup)
+            let again = why == "the link is crawling" || self.last_repair.is_some_and(|t| t.elapsed() < Duration::from_secs(180));
+            if managed && self.store.settings.auto_key && again && !self.key_busy && self.last_key.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                let lasted = self.key_got.map(|t| format!(" (this port lasted {} min)", t.elapsed().as_secs() / 60)).unwrap_or_default();
+                self.last_repair = Some(Instant::now());
+                self.repairs += 1;
+                self.disconnect();
+                self.log(Level::Warn, format!("{why} — the ISP is blocking/throttling this port{lasted}; getting a fresh key (new port)"));
+                self.toast("Port blocked by the ISP — switching to a fresh key", true);
+                self.request_key(true, true);
+                return;
+            }
             self.repair_because(why);
         }
     }
@@ -797,6 +837,10 @@ impl App {
                 Probe::Latency(v) => {
                     self.probing_lat = false;
                     self.stats.latency = v;
+                    self.stats.lat_recent.push_back(v);
+                    if self.stats.lat_recent.len() > 6 {
+                        self.stats.lat_recent.pop_front();
+                    }
                     match v {
                         Some(ms) => {
                             self.stats.lat_fail = 0;
@@ -828,6 +872,20 @@ impl App {
                     self.dns_times.extend(v);
                 }
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
+                Probe::Throughput(v) => {
+                    self.thr_probing = false;
+                    const SLOW: f64 = 48.0 * 1024.0;
+                    match v {
+                        Some(bps) if bps >= SLOW => self.thr_strikes = 0,
+                        _ => {
+                            self.thr_strikes += 1;
+                            self.log(Level::Warn, match v {
+                                Some(bps) => format!("link test: {:.0} KB/s — very slow (ISP throttling?)", bps / 1024.0),
+                                None => "link test: nothing could be downloaded".to_string(),
+                            });
+                        }
+                    }
+                }
                 Probe::Discord(d) => {
                     match &d {
                         Ok(m) => self.log(Level::Info, format!("Discord: {m}")),
@@ -1073,6 +1131,17 @@ impl App {
             self.last_lat = Some(now);
             let tx = self.probe_tx.clone();
             std::thread::spawn(move || { let _ = tx.send(Probe::Latency(net::latency_ms(via))); });
+        }
+        // apps want data but little comes in: check whether the link crawls
+        let demand: u64 = self.stats.conn_rate.iter().rev().take(20).sum();
+        if connected && self.store.settings.tun && !self.thr_probing && sess.started.elapsed() > Duration::from_secs(20)
+            && self.thr_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+            && self.disp_down < 48.0 * 1024.0 && demand >= 4
+        {
+            self.thr_probing = true;
+            self.thr_last = Some(now);
+            let tx = self.probe_tx.clone();
+            std::thread::spawn(move || { let _ = tx.send(Probe::Throughput(crate::extras::quick_throughput())); });
         }
         if connected && !self.probing_ip && self.last_ip.is_none() && self.ip_failed.is_none_or(|t| t.elapsed() >= Duration::from_secs(45)) {
             self.probing_ip = true;

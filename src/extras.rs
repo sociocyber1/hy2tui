@@ -82,6 +82,52 @@ pub fn speed_test(via: Option<std::net::SocketAddr>, p: std::sync::Arc<SpeedProg
     })
 }
 
+/// Is the tunnel really delivering? Downloads up to 256 KB (max ~8 s) and
+/// returns bytes/s, or None if nothing could be fetched. Run only when the
+/// link looks slow while apps want data, so it costs almost nothing.
+pub fn quick_throughput() -> Option<f64> {
+    let urls: Vec<String> = match std::env::var("HY2TUI_PROBE_URL") {
+        Ok(u) if !u.is_empty() => vec![u],
+        _ => vec![
+            "https://speed.cloudflare.com/__down?bytes=262144".into(),
+            "https://nbg1-speed.hetzner.com/100MB.bin".into(),
+        ],
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    rt.block_on(async {
+        let c = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(6))
+            .user_agent("Mozilla/5.0 (X11; Linux x86_64) hy2tui")
+            .build()
+            .ok()?;
+        // a slow answer from one site is not proof: try the next before
+        // calling the link slow
+        let mut best: Option<f64> = None;
+        for u in urls {
+            let t0 = Instant::now();
+            let Ok(Ok(mut r)) = tokio::time::timeout(Duration::from_secs(6), c.get(&u).send()).await else { continue };
+            if !r.status().is_success() {
+                continue;
+            }
+            let mut n = 0u64;
+            while n < 262_144 && t0.elapsed() < Duration::from_secs(8) {
+                match tokio::time::timeout(Duration::from_secs(8).saturating_sub(t0.elapsed()), r.chunk()).await {
+                    Ok(Ok(Some(ch))) => n += ch.len() as u64,
+                    _ => break,
+                }
+            }
+            if n > 0 {
+                let bps = n as f64 / t0.elapsed().as_secs_f64().max(0.05);
+                best = Some(best.map_or(bps, |b: f64| b.max(bps)));
+                if bps >= 48.0 * 1024.0 {
+                    break; // fast enough: the tunnel is fine
+                }
+            }
+        }
+        best
+    })
+}
+
 // ---------------------------------------------------------------- usage
 
 fn now_secs() -> u64 {

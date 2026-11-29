@@ -366,7 +366,38 @@ pub fn iface_exists(name: &str) -> bool {
 }
 
 pub fn latency_ms(via: Option<SocketAddr>) -> Option<u64> {
-    http_get("1.1.1.1", "/", via, Duration::from_secs(5)).ok().map(|(d, _)| d.as_millis() as u64)
+    let web = http_get("1.1.1.1", "/", via, Duration::from_secs(5)).ok().map(|(d, _)| d.as_millis() as u64);
+    if web.is_some_and(|ms| ms <= 1500) || via.is_some() {
+        return web;
+    }
+    // slow or failed: ask a second, unrelated target (a DNS query to Google
+    // and Quad9 through the tunnel) so one sick site can't make us think
+    // the whole tunnel is dead and churn keys
+    let other = dns_rtt_ms();
+    match (web, other) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn dns_rtt_ms() -> Option<u64> {
+    use std::net::UdpSocket;
+    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(400))).ok()?;
+    let t = Instant::now();
+    let q = crate::dns::build_query("cloudflare.com", 0x6c61);
+    let mut buf = [0u8; 1500];
+    while t.elapsed() < Duration::from_secs(3) {
+        for up in ["8.8.8.8:53", "9.9.9.9:53"] {
+            let _ = s.send_to(&q, up);
+        }
+        while let Ok((n, _)) = s.recv_from(&mut buf) {
+            if n >= 12 && buf[..2] == q[..2] {
+                return Some(t.elapsed().as_millis() as u64);
+            }
+        }
+    }
+    None
 }
 
 /// Exit IP + location as seen by the internet.
