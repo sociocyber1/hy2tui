@@ -231,7 +231,16 @@ fn real_main() -> Result<()> {
             let dns = net::DnsGuard::apply(&["1.1.1.1".to_string(), "8.8.8.8".to_string()])
                 .map_err(|e| eprintln!("warning: cannot set DNS ({e}); keeping the system DNS"))
                 .ok();
-            eprintln!("plain mode: bare hysteria core, profile \"{}\", DNS 1.1.1.1 through the tunnel.", profile.name);
+            // hy2tui hides IPv6 when the server has none; the bare core
+            // doesn't, so apps would try IPv6 into a dead end and hang.
+            // Switch IPv6 off for the test, back on afterwards.
+            let v6keys = ["net.ipv6.conf.all.disable_ipv6", "net.ipv6.conf.default.disable_ipv6"];
+            let v6old: Vec<(String, String)> = v6keys.iter().filter_map(|k| {
+                let p = format!("/proc/sys/{}", k.replace('.', "/"));
+                std::fs::read_to_string(p).ok().map(|v| (k.to_string(), v.trim().to_string()))
+            }).collect();
+            net::restore_sysctl(&v6keys.iter().map(|k| (k.to_string(), "1".to_string())).collect::<Vec<_>>());
+            eprintln!("plain mode: bare hysteria core, profile \"{}\", DNS 1.1.1.1 through the tunnel, IPv6 off for the test.", profile.name);
             eprintln!("Try the Discord call now. Ctrl+C to stop (DNS is restored).\n");
             unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN); }
             let mut cmd = std::process::Command::new(&core_path);
@@ -245,8 +254,9 @@ fn real_main() -> Result<()> {
             }
             let st = cmd.status();
             drop(dns);
+            net::restore_sysctl(&v6old);
             let _ = std::fs::remove_file(&cfg_path);
-            eprintln!("\nstopped ({}); DNS restored", st.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
+            eprintln!("\nstopped ({}); DNS and IPv6 restored", st.map(|s| s.to_string()).unwrap_or_else(|e| e.to_string()));
         }
         Some("connect") | Some("--proxy-only") | None => {
             let mut store = Store::load(&paths)?;
