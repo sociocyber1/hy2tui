@@ -588,6 +588,7 @@ pub fn network_reset(own_tun: &str) -> Vec<String> {
         return log;
     }
     reset_dns(&mut log);
+    crate::xray::down(); // our routes into Xray's TUN, if a crash left them
     quic_block(own_tun, false);
     cleanup_routes(&[own_tun, "hytun", "cybervpn"], &mut log);
     log

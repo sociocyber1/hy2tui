@@ -1,6 +1,6 @@
 [package]
 name = "hy2tui"
-version = "0.2.7"
+version = "0.3.0"
 edition = "2021"
 description = "Terminal Hysteria2 client: full-system TUN VPN with a btop-like dashboard"
 license = "GPL-3.0-or-later"
@@ -21,6 +21,9 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2", "system-proxy"] }
 lzma-rs = "0.3"
 idna = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+miniz_oxide = "0.8"
 
 [profile.release]
 opt-level = 3

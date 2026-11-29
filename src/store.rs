@@ -70,6 +70,11 @@ pub struct Settings {
     pub block_quic: bool,
     /// Desktop notifications (connected, key renewed, …).
     pub notify: bool,
+    /// "xray" (like v2rayNG: Chrome-like QUIC, harder for the ISP to spot)
+    /// or "hysteria" (the official core). Falls back to hysteria by itself.
+    pub engine: String,
+    /// Update the cores in the background while connected.
+    pub auto_update_core: bool,
 }
 
 impl Default for Settings {
@@ -98,6 +103,8 @@ impl Default for Settings {
             api_key: "afhp98eypodhf08dy9h3nrf0yfh".into(),
             block_quic: true,
             notify: true,
+            engine: "xray".into(),
+            auto_update_core: true,
         }
     }
 }

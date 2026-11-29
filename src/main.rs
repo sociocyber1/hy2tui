@@ -14,6 +14,8 @@ mod net;
 mod store;
 mod ui;
 mod uri;
+mod xray;
+mod updater;
 
 use anyhow::{bail, Result};
 use std::io::Write;
@@ -28,6 +30,8 @@ USAGE
   hy2tui connect [N]       open the TUI and connect to profile N (default: last used)
   hy2tui --proxy-only      switch to proxy-only mode (no root): browsers use
                            SOCKS5/HTTP 127.0.0.1:2080, nothing else changes
+  hy2tui update            download the newest hysteria and Xray cores now
+                           (connected, hy2tui also does it in the background)
   hy2tui plain [N]         A/B test for calls: the bare hysteria core in TUN
                            mode, without hy2tui's DNS, rules and watchdog
   hy2tui add [LINK…]       add hy2:// links (no args = read clipboard)
@@ -211,6 +215,16 @@ fn real_main() -> Result<()> {
             }
             for l in log {
                 println!("{l}");
+            }
+        }
+        Some("update") => {
+            // both cores now (the TUI also does this in the background)
+            for (name, r) in [("hysteria", updater::update_hysteria(&paths)), ("Xray", updater::update_xray(&paths))] {
+                match r {
+                    Ok(Some(v)) => println!("{name}: updated to {v} (sha256 ok)"),
+                    Ok(None) => println!("{name}: up to date"),
+                    Err(e) => println!("{name}: {e:#}"),
+                }
             }
         }
         Some("plain") => {

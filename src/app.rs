@@ -75,6 +75,17 @@ pub struct Session {
     pub sysctl_restore: Vec<(String, String)>,
     /// UDP 443 (QUIC) rejected on the TUN while connected
     pub quic_blocked: Option<String>,
+    pub engine: Engine,
+    /// our routes into Xray's TUN (hysteria routes by itself)
+    pub xray_routes: Option<crate::xray::Routes>,
+}
+
+/// Which core carries the tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Hysteria,
+    /// Xray-core, configured like v2rayNG
+    Xray,
 }
 
 impl Drop for Session {
@@ -82,6 +93,7 @@ impl Drop for Session {
         if let Some(mut c) = self.child.take() {
             core::stop(&mut c);
         }
+        self.xray_routes.take();
         if let Some(mut d) = self.dns.take() {
             d.restore();
         }
@@ -132,7 +144,7 @@ pub struct Stats {
     last_cpu: Option<(u64, Instant)>,
 }
 
-enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)), Voice(Option<(f64, f64, f64)>), Discord(Result<String, String>), Throughput(Option<f64>) }
+enum Probe { Latency(Option<u64>), Ip(Option<String>), Apps(std::collections::HashMap<u16, String>), DnsTimes(Vec<(String, Option<u64>)>), Ipv6(Option<bool>), DnsBench(Vec<(String, String, Option<u64>)>), Key(Result<String, String>, bool), Speed(Result<f64, String>), Udp((bool, bool)), Voice(Option<(f64, f64, f64)>), Discord(Result<String, String>), Throughput(Option<f64>), CoreUpdate(Vec<(bool, String)>), XrayReady(Result<Option<String>, String>) }
 
 pub struct App {
     pub paths: Paths,
@@ -197,6 +209,15 @@ pub struct App {
     thr_probing: bool,
     thr_last: Option<Instant>,
     thr_strikes: u8,
+    /// Xray failed here: use hysteria until then
+    xray_off_until: Option<Instant>,
+    xray_installing: bool,
+    /// shown in the health check: which engine and why
+    pub engine_note: String,
+    pub xray_ver: String,
+    xray_fail_note: Option<String>,
+    upd_running: bool,
+    upd_last: Option<Instant>,
     /// exit-IP lookup failed at: retry later, not in a loop
     ip_failed: Option<Instant>,
     repairs: u32,
@@ -237,7 +258,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -353,7 +374,12 @@ impl App {
                 }
             }
         }
-        let cfg = core::build_config(&profile, &uri, &s, &server_ips, proxy_ports);
+        // engine: Xray like v2rayNG when we can, else the hysteria core
+        let (engine, pin) = self.pick_engine(&uri, &server_ips);
+        let cfg = match engine {
+            Engine::Xray => crate::xray::build_config(&profile, &uri, &s, &server_ips[0], proxy_ports, pin.as_deref()),
+            Engine::Hysteria => core::build_config(&profile, &uri, &s, &server_ips, proxy_ports),
+        };
         let cfg_path = match core::write_config(&cfg) {
             Ok(p) => p,
             Err(e) => return self.toast(format!("Cannot write core config: {e}"), true),
@@ -380,6 +406,9 @@ impl App {
         for m in pre_log {
             self.log(Level::Warn, m);
         }
+        if let Some(m) = self.xray_fail_note.take() {
+            self.log(Level::Warn, m);
+        }
         if let Some(m) = &mixed {
             self.log(Level::Info, format!("browser proxy ready: SOCKS5 + HTTP on {}", m.listen));
         }
@@ -395,13 +424,44 @@ impl App {
             sysctl_restore = restore;
         }
 
-        let child = match core::spawn(&core_path, &cfg_path, self.log_tx.clone()) {
+        let spawned = match engine {
+            Engine::Xray => crate::xray::spawn(&crate::xray::path(&self.paths), &cfg_path, self.log_tx.clone()),
+            Engine::Hysteria => core::spawn(&core_path, &cfg_path, self.log_tx.clone()),
+        };
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 net::restore_sysctl(&sysctl_restore);
+                if engine == Engine::Xray {
+                    return self.xray_failed(idx, &format!("{e:#}"));
+                }
                 return self.toast(format!("{e:#}"), true);
             }
         };
+        // Xray only makes the TUN; the routes into it are ours
+        let mut xray_routes = None;
+        if engine == Engine::Xray {
+            if s.tun {
+                let (mut v4, mut v6): (Vec<String>, Vec<String>) = (vec![], vec![]);
+                if s.bypass_lan {
+                    v4.extend(core::LAN_V4.iter().map(|x| x.to_string()));
+                    v6.extend(core::LAN_V6.iter().map(|x| x.to_string()));
+                }
+                for e in &s.exclude {
+                    if e.contains(':') { v6.push(e.clone()) } else { v4.push(e.clone()) }
+                }
+                match crate::xray::Routes::up(&s.tun_name, &server_ips, &v4, &v6) {
+                    Ok(rt) => xray_routes = Some(rt),
+                    Err(e) => {
+                        core::stop(&mut child);
+                        net::restore_sysctl(&sysctl_restore);
+                        return self.xray_failed(idx, &format!("{e:#}"));
+                    }
+                }
+            }
+            let via = if s.tun { None } else { mixed.as_ref().map(|m| m.listen) };
+            crate::xray::watch_ready(self.log_tx.clone(), via, Duration::from_secs(20));
+        }
 
         let mut dns_server = None;
         let dns = if s.tun && s.override_dns {
@@ -436,11 +496,73 @@ impl App {
             started: Instant::now(), connected_at: None, restarts: 0, reconnects: 0,
             next_restart: None, dns, dns_server, mixed, bypass, sysctl_restore,
             quic_blocked: (s.tun && s.block_quic && net::quic_block(&s.tun_name, true)).then(|| s.tun_name.clone()),
+            engine, xray_routes,
         });
         self.status = Status::Connecting;
         self.screen = Screen::Dashboard;
         self.store.last_used = Some(idx);
         self.save();
+    }
+
+    /// Xray (like v2rayNG) if it's installed and didn't fail recently;
+    /// links with insecure=1 get their certificate pinned first, as v2rayNG
+    /// does (current Xray has no "skip verification").
+    fn pick_engine(&mut self, uri: &Hy2Uri, ips: &[IpAddr]) -> (Engine, Option<String>) {
+        let s = &self.store.settings;
+        if s.engine != "xray" {
+            self.engine_note = "hysteria core (engine = \"hysteria\" in settings)".into();
+            return (Engine::Hysteria, None);
+        }
+        if let Some(t) = self.xray_off_until.filter(|t| Instant::now() < *t) {
+            self.engine_note = format!("hysteria core — Xray failed, retrying it in {} min", t.saturating_duration_since(Instant::now()).as_secs() / 60 + 1);
+            return (Engine::Hysteria, None);
+        }
+        let bin = crate::xray::path(&self.paths);
+        let Some(ver) = crate::xray::version(&bin) else {
+            self.start_xray_install();
+            self.engine_note = "hysteria core — downloading Xray, switching when ready".into();
+            return (Engine::Hysteria, None);
+        };
+        let mut pin = None;
+        if uri.insecure && uri.pin_sha256.is_none() {
+            let port = uri.ports.split([',', '-']).next().and_then(|p| p.trim().parse().ok()).unwrap_or(443);
+            match crate::xray::quic_cert_sha256(ips[0], port, uri.sni_or_host()) {
+                Ok(h) => {
+                    self.log(Level::Info, format!("server certificate pinned for Xray: {}…", &h[..16]));
+                    pin = Some(h);
+                }
+                Err(e) => {
+                    self.engine_note = format!("hysteria core — cannot read the server certificate for Xray ({e})");
+                    return (Engine::Hysteria, None);
+                }
+            }
+        }
+        self.engine_note = format!("Xray {ver} — like v2rayNG (Chrome-like QUIC)");
+        self.xray_ver = ver;
+        (Engine::Xray, pin)
+    }
+
+    /// Xray could not do it: hysteria for the next 30 min, connect again
+    /// right away (from the watchdog, once this attempt's ports are freed).
+    fn xray_failed(&mut self, idx: usize, why: &str) {
+        self.xray_off_until = Some(Instant::now() + Duration::from_secs(30 * 60));
+        self.session = None;
+        self.xray_fail_note = Some(format!("Xray engine failed ({why}) — using the hysteria core for 30 min"));
+        self.status = Status::Connecting;
+        self.retry_connect = Some((idx, Instant::now()));
+    }
+
+    /// Download Xray in the background (first use).
+    fn start_xray_install(&mut self) {
+        if self.xray_installing {
+            return;
+        }
+        self.xray_installing = true;
+        let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
+        std::thread::spawn(move || {
+            let r = crate::updater::update_xray(&paths).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Probe::XrayReady(r));
+        });
     }
 
     /// First connect failure: tear the session down, reset leftover network
@@ -699,7 +821,7 @@ impl App {
         // our own key (from the SocioCyberneering API) that doesn't connect
         // within 10 s: the server was rebuilt or the key changed — get a fresh one
         let managed = self.store.last_used.and_then(|i| self.store.profiles.get(i)).is_some_and(|p| p.managed);
-        if managed && self.store.settings.auto_key && !self.key_busy && self.net_sig.is_some()
+        if managed && self.store.settings.auto_key && !self.key_busy && self.net_sig.is_some() && sess.engine == Engine::Hysteria
             && sess.connected_at.is_none() && sess.started.elapsed() > Duration::from_secs(10)
             && self.last_key.is_none_or(|t| t.elapsed() > Duration::from_secs(60))
         {
@@ -807,6 +929,15 @@ impl App {
             if self.traffic.on_log(&l) {
                 continue; // connection event → connections tab
             }
+            if l.msg == "xray: no traffic gets through"
+                && self.session.as_ref().is_some_and(|s| s.engine == Engine::Xray && s.connected_at.is_none())
+            {
+                if let Some(i) = self.store.last_used {
+                    self.push_log(l);
+                    self.xray_failed(i, "nothing got through in 20 s");
+                    return;
+                }
+            }
             if l.msg == "failed to initialize client" && self.session.is_some() && !self.auto_repaired {
                 repair = true;
             }
@@ -872,6 +1003,34 @@ impl App {
                     self.dns_times.extend(v);
                 }
                 Probe::Key(r, ca) => self.on_api_key(r, ca),
+                Probe::XrayReady(res) => {
+                    self.xray_installing = false;
+                    match res {
+                        Ok(v) => {
+                            let v = v.or_else(|| crate::xray::version(&crate::xray::path(&self.paths))).unwrap_or_default();
+                            self.log(Level::Info, format!("Xray {v} downloaded (sha256 ok)"));
+                            // on the stand-in hysteria core right now: switch while the link is quiet
+                            let on_stand_in = self.session.as_ref().is_some_and(|s| s.engine == Engine::Hysteria)
+                                && self.store.settings.engine == "xray" && self.xray_off_until.is_none();
+                            if on_stand_in && self.disp_down < 20.0 * 1024.0 {
+                                if let Some(i) = self.store.last_used {
+                                    self.toast(format!("Xray {v} ready — switching the tunnel to it"), false);
+                                    self.disconnect();
+                                    self.connect(i);
+                                }
+                            } else if on_stand_in {
+                                self.toast(format!("Xray {v} ready — used from the next connect"), false);
+                            }
+                        }
+                        Err(e) => self.log(Level::Warn, format!("Xray download failed: {e} (will retry on the next connect)")),
+                    }
+                }
+                Probe::CoreUpdate(msgs) => {
+                    self.upd_running = false;
+                    for (warn, m) in msgs {
+                        self.log(if warn { Level::Warn } else { Level::Info }, m);
+                    }
+                }
                 Probe::Throughput(v) => {
                     self.thr_probing = false;
                     const SLOW: f64 = 48.0 * 1024.0;
@@ -1014,13 +1173,16 @@ impl App {
         let tx = self.log_tx.clone();
         let mut new_status = None;
         let mut msgs: Vec<(Level, String)> = vec![];
+        let mut xray_exit: Option<(bool, String)> = None;
         if let Some(sess) = &mut self.session {
             if let Some(child) = &mut sess.child {
                 if let Ok(Some(st)) = child.try_wait() {
                     sess.child = None;
-                    sess.connected_at = None;
                     msgs.push((Level::Error, format!("core exited ({st})")));
-                    if auto {
+                    if sess.engine == Engine::Xray {
+                        // never worked → Xray can't do it here; worked → start over
+                        xray_exit = Some((sess.connected_at.is_none(), format!("Xray exited ({st})")));
+                    } else if auto {
                         sess.restarts += 1;
                         let delay = (2u64 << sess.restarts.min(4)).min(30);
                         sess.next_restart = Some(Instant::now() + Duration::from_secs(delay));
@@ -1029,6 +1191,7 @@ impl App {
                     } else {
                         new_status = Some(Status::Failed("core stopped".into()));
                     }
+                    sess.connected_at = None;
                 }
             } else if let (Some(t), Some(core)) = (sess.next_restart, core_path) {
                 if Instant::now() >= t {
@@ -1052,6 +1215,16 @@ impl App {
         }
         if let Some(s) = new_status {
             self.status = s;
+        }
+        if let (Some((never_worked, why)), Some(i)) = (xray_exit, self.store.last_used) {
+            if never_worked {
+                self.xray_failed(i, &why);
+            } else if auto {
+                self.repair_because(&why);
+            } else {
+                self.session = None;
+                self.status = Status::Failed("core stopped".into());
+            }
         }
     }
 
@@ -1131,6 +1304,35 @@ impl App {
             self.last_lat = Some(now);
             let tx = self.probe_tx.clone();
             std::thread::spawn(move || { let _ = tx.send(Probe::Latency(net::latency_ms(via))); });
+        }
+        // fresh cores in the background (applied on the next connect)
+        if connected && self.store.settings.auto_update_core && !self.upd_running
+            && sess.connected_at.is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+            && self.upd_last.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 3600))
+        {
+            self.upd_running = true;
+            self.upd_last = Some(now);
+            let (tx, paths) = (self.probe_tx.clone(), self.paths.clone());
+            let ours = self.core_path.as_deref() == Some(self.paths.data_dir.join("bin/hysteria").as_path());
+            let xray = self.store.settings.engine == "xray" && !self.xray_installing;
+            std::thread::spawn(move || {
+                let mut out = vec![];
+                if ours {
+                    match crate::updater::update_hysteria(&paths) {
+                        Ok(Some(v)) => out.push((false, format!("hysteria core updated to {v} — used from the next connect"))),
+                        Ok(None) => {}
+                        Err(e) => out.push((true, format!("hysteria core update: {e:#}"))),
+                    }
+                }
+                if xray {
+                    match crate::updater::update_xray(&paths) {
+                        Ok(Some(v)) => out.push((false, format!("Xray updated to {v} — used from the next connect"))),
+                        Ok(None) => {}
+                        Err(e) => out.push((true, format!("Xray update: {e:#}"))),
+                    }
+                }
+                let _ = tx.send(Probe::CoreUpdate(out));
+            });
         }
         // apps want data but little comes in: check whether the link crawls
         let demand: u64 = self.stats.conn_rate.iter().rev().take(20).sum();

@@ -137,7 +137,11 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(format!("  ▲ {}", fmt_rate(app.disp_up)), Style::new().fg(UP)));
         }
     }
-    let right = Span::styled(format!("core {} ", app.core_version), Style::new().fg(DIM));
+    let engine = match app.session.as_ref().map(|s| s.engine) {
+        Some(crate::app::Engine::Xray) => format!("xray {} ", app.xray_ver),
+        _ => format!("core {} ", app.core_version),
+    };
+    let right = Span::styled(engine, Style::new().fg(DIM));
     let w = right.width() as u16;
     f.render_widget(Paragraph::new(Line::from(spans)), area);
     if area.width > w + 40 {
@@ -1020,7 +1024,7 @@ mod render_tests {
             child: None,
             started: Instant::now() - Duration::from_secs(3725),
             connected_at: Some(Instant::now() - Duration::from_secs(3720)),
-            restarts: 0, reconnects: 1, next_restart: None, dns: None, dns_server: None, mixed: None, bypass: None, sysctl_restore: vec![], quic_blocked: None,
+            restarts: 0, reconnects: 1, next_restart: None, dns: None, dns_server: None, mixed: None, bypass: None, sysctl_restore: vec![], quic_blocked: None, engine: crate::app::Engine::Hysteria, xray_routes: None,
         });
         app.status = Status::Connected;
         app.screen = Screen::Dashboard;
@@ -1122,13 +1126,17 @@ fn check(ok: Option<bool>, label: &str, detail: String) -> Line<'static> {
 }
 
 fn draw_health(f: &mut Frame, app: &App) {
-    let r = centered(f.area(), 100, 21);
+    let r = centered(f.area(), 100, 22);
     f.render_widget(Clear, r);
     let s = &app.store.settings;
     let sess = app.session.as_ref();
     let on = app.status == Status::Connected;
     let mut l = vec![Line::styled("  Is everything protected? (live)", Style::new().fg(DIM)), Line::raw("")];
     l.push(check(Some(on), "VPN connected", sess.map(|x| x.profile.name.clone()).unwrap_or_else(|| "off".into())));
+    if sess.is_some() {
+        let xray = sess.is_some_and(|x| x.engine == crate::app::Engine::Xray);
+        l.push(check(xray.then_some(true), "engine", app.engine_note.clone()));
+    }
     l.push(if s.tun {
         check(Some(on && crate::net::iface_exists(&s.tun_name)), "whole system (TUN)", format!("device {}", s.tun_name))
     } else {
