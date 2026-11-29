@@ -226,6 +226,10 @@ pub struct App {
     /// automatic reconnects this run and the last reason (health check)
     pub auto_reconnects: u32,
     pub last_auto: Option<(String, String)>,
+    /// download has been ~0 since then (the only in-session repair signal)
+    zero_down_since: Option<Instant>,
+    /// when Xray exited during sessions (2 in 2 min → hysteria for a while)
+    xray_exits: Vec<Instant>,
     upd_running: bool,
     upd_last: Option<Instant>,
     /// exit-IP lookup failed at: retry later, not in a loop
@@ -268,7 +272,7 @@ impl App {
             tab: Tab::Overview, traffic: Traffic::default(), dns_log: VecDeque::new(),
             conn_scroll: 0, dns_scroll: 0, only_open: false,
             frame: 0, flow_down: 0.0, flow_up: 0.0, disp_down: 0.0, disp_up: 0.0,
-            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, downloads: vec![], xray_retry_at: None, xray_installed: None, auto_reconnects: 0, last_auto: None, upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
+            dns_tx, dns_rx, probing_apps: false, dns_times: Default::default(), dns_probing: false, dns_bench: vec![], dns_benching: false, auto_repaired: false, voice: None, voice_testing: false, discord: None, udp_ok: None, udp_checked: false, speed_running: false, speed: None, speed_progress: Default::default(), usage: crate::extras::Usage::default(), usage_mark: (0, 0), usage_saved: Instant::now(), key_busy: false, last_key: None, key_got: None, thr_probing: false, thr_last: None, thr_strikes: 0, xray_off_until: None, xray_installing: false, engine_note: String::new(), xray_ver: String::new(), xray_fail_note: None, downloads: vec![], xray_retry_at: None, xray_installed: None, auto_reconnects: 0, last_auto: None, zero_down_since: None, xray_exits: vec![], upd_running: false, upd_last: None, ip_failed: None, last_repair: None, repairs: 0, net_sig: net::default_route(), net_changed_at: None, last_watch: Instant::now(), retry_connect: None, last_proxy_addr, last_apps: Instant::now(),
             log_tx, log_rx, probe_tx, probe_rx,
             probing_lat: false, probing_ip: false, last_lat: None, last_ip: None,
             last_sample: Instant::now(), last_dns_check: Instant::now(), clk: net::clk_tck(),
@@ -971,22 +975,14 @@ impl App {
             Some("the TUN device was not created")
         } else if matches!(self.status, Status::Connecting | Status::Reconnecting(_)) && up > Duration::from_secs(25) && sess.connected_at.is_none() {
             Some("still not connected after 25 s")
-        } else if self.status == Status::Connected && self.stats.lat_fail >= 3 && self.disp_down < 2048.0 {
-            // nothing comes back: dead. Judged by download only — apps (a
-            // call, retries) keep uploading into a dead tunnel. A busy
-            // stream has plenty of download, so it never trips this.
-            Some("connected, but nothing comes back")
-        } else if self.status == Status::Connected && self.thr_strikes >= 2 && !self.call_active() {
-            // two download tests in a row crawled while apps wanted data
-            Some("the link is crawling")
-        } else if self.status == Status::Connected && up > Duration::from_secs(30) && self.disp_down < 64.0 * 1024.0 && !self.call_active()
-            && self.stats.lat_recent.len() >= 6
-            && self.stats.lat_recent.iter().map(|v| v.unwrap_or(5000)).sum::<u64>() / 6 > 2000
+        } else if self.status == Status::Connected
+            && self.zero_down_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+            && (self.stats.lat_fail >= 2 || self.stats.latency.is_some_and(|ms| ms > 3000))
         {
-            // alive but crawling (the ISP throttles this port): the last six
-            // probes average > 2 s (a failure counts as 5 s) — and it's not
-            // just a busy link, little is coming in
-            Some("the link is crawling")
+            // the ONLY reason to touch a working session: nothing has come
+            // in for 10 s AND the ping fails or is very high. A quiet but
+            // healthy link (ping fine) or a busy one is never touched.
+            Some("0 KB/s for 10 s and the ping fails")
         } else {
             None
         };
@@ -994,12 +990,13 @@ impl App {
             self.stats.lat_fail = 0;
             self.stats.lat_recent.clear();
             self.thr_strikes = 0;
+            self.zero_down_since = None;
             // failing again soon after a reconnect: the ISP blocks/throttles
             // this port, a reconnect won't help — get a fresh key (new port)
             // a crawling port (the user saw: "very slow, then a new key fixed
             // it") goes straight to a fresh key; a dead link first gets a
             // plain reconnect (could be a Wi-Fi hiccup)
-            let again = why == "the link is crawling" || self.last_repair.is_some_and(|t| t.elapsed() < Duration::from_secs(180));
+            let again = self.last_repair.is_some_and(|t| t.elapsed() < Duration::from_secs(180));
             if managed && self.store.settings.auto_key && again && !self.key_busy && self.last_key.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                 let lasted = self.key_got.map(|t| format!(" (this port lasted {} min)", t.elapsed().as_secs() / 60)).unwrap_or_default();
                 self.auto_reconnects += 1;
@@ -1265,6 +1262,12 @@ impl App {
         // animations
         self.frame = self.frame.wrapping_add(1);
         self.disp_down += (self.stats.down_now - self.disp_down) * 0.35;
+        // "0 KB/s" timer for the repair rule (raw rate, not the smoothed one)
+        if self.status == Status::Connected && self.stats.down_now < 1024.0 {
+            self.zero_down_since.get_or_insert_with(Instant::now);
+        } else {
+            self.zero_down_since = None;
+        }
         self.disp_up += (self.stats.up_now - self.disp_up) * 0.35;
         let speed = |b: f64| if b < 512.0 { 0.0 } else { 0.25 + (b / 1024.0).log10().max(0.0) * 0.35 };
         self.flow_down += speed(self.disp_down);
@@ -1354,10 +1357,19 @@ impl App {
             self.status = s;
         }
         if let (Some((never_worked, why)), Some(i)) = (xray_exit, self.store.last_used) {
-            if never_worked {
+            self.xray_exits.retain(|t| t.elapsed() < Duration::from_secs(120));
+            self.xray_exits.push(Instant::now());
+            if never_worked || self.xray_exits.len() >= 2 {
+                // never worked, or keeps dying: hysteria for 30 min
                 self.xray_failed(i, &why);
             } else if auto {
-                self.repair_because(&why);
+                // once: start again in 3 s (not instantly, never in a loop)
+                self.session = None;
+                self.auto_reconnects += 1;
+                self.last_auto = Some((crate::core::now_hms(), why.clone()));
+                self.log(Level::Warn, format!("{why} — starting it again in 3 s"));
+                self.status = Status::Reconnecting(1);
+                self.retry_connect = Some((i, Instant::now() + Duration::from_secs(3)));
             } else {
                 self.session = None;
                 self.status = Status::Failed("core stopped".into());
@@ -1456,7 +1468,7 @@ impl App {
         let demand: u64 = self.stats.conn_rate.iter().rev().take(20).sum();
         if connected && self.store.settings.tun && !self.thr_probing && sess_started.elapsed() > Duration::from_secs(20)
             && self.thr_last.is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-            && self.disp_down < 48.0 * 1024.0 && demand >= 4 && !self.call_active()
+            && self.disp_down < 48.0 * 1024.0 && demand >= 4 && !self.call_active() && false
         {
             self.thr_probing = true;
             self.thr_last = Some(now);

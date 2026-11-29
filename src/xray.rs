@@ -101,28 +101,44 @@ pub fn outbound(p: &Profile, u: &Hy2Uri, server_ip: &IpAddr, pin: Option<&str>) 
     })
 }
 
-/// Whole Xray config. `proxy_ports`: (socks, http) for the browser proxy.
+/// Whole Xray config, shaped like v2rayNG's (assets/v2ray_config_with_tun.json
+/// + CoreConfigManager): user level 8 with its policy, sniffing http/tls/quic
+/// on every inbound (connections go to the server *by name*, the server
+/// resolves them), proxy/direct/block outbounds, routing AsIs.
+/// `proxy_ports`: (socks, http) for the browser proxy.
 pub fn build_config(p: &Profile, u: &Hy2Uri, s: &Settings, server_ip: &IpAddr, proxy_ports: Option<(u16, u16)>, pin: Option<&str>) -> Value {
+    let sniff = json!({ "enabled": true, "destOverride": ["http", "tls", "quic"] });
     let mut inbounds = vec![];
     if s.tun {
         inbounds.push(json!({
             "tag": "tun", "port": 0, "protocol": "tun",
             "settings": {
-                "name": s.tun_name, "mtu": s.mtu,
+                "name": s.tun_name, "mtu": s.mtu, "userLevel": 8,
                 "gateway": ["100.100.100.101/30", "2001::ffff:ffff:ffff:fff1/126"],
-            }
+            },
+            "sniffing": sniff,
         }));
     }
     if let Some((socks, http)) = proxy_ports {
         inbounds.push(json!({ "tag": "socks", "listen": "127.0.0.1", "port": socks, "protocol": "socks",
-            "settings": { "auth": "noauth", "udp": true } }));
-        inbounds.push(json!({ "tag": "http", "listen": "127.0.0.1", "port": http, "protocol": "http", "settings": {} }));
+            "settings": { "auth": "noauth", "udp": true, "userLevel": 8 }, "sniffing": sniff }));
+        inbounds.push(json!({ "tag": "http", "listen": "127.0.0.1", "port": http, "protocol": "http",
+            "settings": { "userLevel": 8 }, "sniffing": sniff }));
     }
     json!({
         // access log on stdout feeds the Connections tab
         "log": { "loglevel": "warning", "access": "", "dnsLog": false },
+        "policy": {
+            "levels": { "8": { "handshake": 4, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1 } },
+            "system": { "statsOutboundUplink": true, "statsOutboundDownlink": true },
+        },
         "inbounds": inbounds,
-        "outbounds": [ outbound(p, u, server_ip, pin) ],
+        "outbounds": [
+            outbound(p, u, server_ip, pin),
+            { "tag": "direct", "protocol": "freedom", "settings": { "domainStrategy": "UseIP" } },
+            { "tag": "block", "protocol": "blackhole", "settings": { "response": { "type": "http" } } },
+        ],
+        "routing": { "domainStrategy": "AsIs", "rules": [] },
     })
 }
 
@@ -417,6 +433,14 @@ mod tests {
         assert_eq!(ib[1]["settings"]["udp"], true);
         assert_eq!(ib[2]["protocol"], "http");
         assert_eq!(c["outbounds"][0]["tag"], "proxy");
+        // like v2rayNG: level 8 policy, sniffing http/tls/quic (by-name to the server)
+        assert_eq!(c["policy"]["levels"]["8"]["uplinkOnly"], 1);
+        assert_eq!(c["policy"]["levels"]["8"]["connIdle"], 300);
+        assert_eq!(ib[0]["settings"]["userLevel"], 8);
+        assert_eq!(ib[0]["sniffing"]["destOverride"], json!(["http", "tls", "quic"]));
+        assert!(ib[0]["sniffing"].get("routeOnly").is_none());
+        assert_eq!(c["outbounds"][1]["protocol"], "freedom");
+        assert_eq!(c["routing"]["domainStrategy"], "AsIs");
     }
 
     #[test]

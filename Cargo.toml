@@ -1,6 +1,6 @@
 [package]
 name = "hy2tui"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Terminal Hysteria2 client: full-system TUN VPN with a btop-like dashboard"
 license = "GPL-3.0-or-later"
